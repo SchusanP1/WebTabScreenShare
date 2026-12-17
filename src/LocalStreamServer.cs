@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
@@ -16,8 +17,10 @@ namespace WebTabScreenShare
         private readonly object _clientsLock = new object();
         private readonly List<TcpClient> _activeClients = new List<TcpClient>();
 
-        private TcpListener _listener;
-        private Thread _acceptThread;
+        private TcpListener _listenerV4;
+        private TcpListener _listenerV6;
+        private Thread _acceptThreadV4;
+        private Thread _acceptThreadV6;
         private Thread _captureThread;
 
         private volatile bool _running;
@@ -35,7 +38,8 @@ namespace WebTabScreenShare
         public int Port { get; private set; }
         public string Url
         {
-            get { return string.Format("http://127.0.0.1:{0}", Port); }
+            // localhost is treated as a Secure Context in Chrome (unlike raw 127.0.0.1 in some APIs)
+            get { return string.Format("http://localhost:{0}", Port); }
         }
 
         public bool IsSharing
@@ -116,18 +120,25 @@ namespace WebTabScreenShare
             _sharing = startSharingImmediately;
             _running = true;
 
-            _listener = BindLocalhostListener();
-            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            BindLocalhostListeners();
 
             _captureThread = new Thread(CaptureLoop);
             _captureThread.IsBackground = true;
             _captureThread.Name = "ScreenCaptureLoop";
             _captureThread.Start();
 
-            _acceptThread = new Thread(AcceptLoop);
-            _acceptThread.IsBackground = true;
-            _acceptThread.Name = "LocalHttpAcceptLoop";
-            _acceptThread.Start();
+            _acceptThreadV4 = new Thread(AcceptLoop);
+            _acceptThreadV4.IsBackground = true;
+            _acceptThreadV4.Name = "LocalHttpAcceptV4";
+            _acceptThreadV4.Start(_listenerV4);
+
+            if (_listenerV6 != null)
+            {
+                _acceptThreadV6 = new Thread(AcceptLoop);
+                _acceptThreadV6.IsBackground = true;
+                _acceptThreadV6.Name = "LocalHttpAcceptV6";
+                _acceptThreadV6.Start(_listenerV6);
+            }
         }
 
         public void Stop()
@@ -141,12 +152,8 @@ namespace WebTabScreenShare
                 Monitor.PulseAll(_frameLock);
             }
 
-            try
-            {
-                if (_listener != null)
-                    _listener.Stop();
-            }
-            catch { }
+            try { if (_listenerV4 != null) _listenerV4.Stop(); } catch { }
+            try { if (_listenerV6 != null) _listenerV6.Stop(); } catch { }
 
             lock (_clientsLock)
             {
@@ -163,30 +170,55 @@ namespace WebTabScreenShare
             Stop();
         }
 
-        private static TcpListener BindLocalhostListener()
+        private void BindLocalhostListeners()
         {
-            // Try stable friendly ports first, then let OS choose a free localhost port
+            // Bind both 127.0.0.1 and ::1 on the same port so http://localhost:<port> resolves instantly with zero IPv6 delay
             for (int p = 47832; p <= 47850; p++)
             {
-                TcpListener tl = null;
+                TcpListener v4 = null;
+                TcpListener v6 = null;
                 try
                 {
-                    tl = new TcpListener(IPAddress.Loopback, p);
-                    tl.Start(32);
-                    return tl;
+                    v4 = new TcpListener(IPAddress.Loopback, p);
+                    v4.Start(32);
+
+                    try
+                    {
+                        v6 = new TcpListener(IPAddress.IPv6Loopback, p);
+                        v6.Start(32);
+                    }
+                    catch
+                    {
+                        // IPv6 loopback may be disabled on some systems; IPv4 is still bound
+                        if (v6 != null) { try { v6.Stop(); } catch { } }
+                        v6 = null;
+                    }
+
+                    _listenerV4 = v4;
+                    _listenerV6 = v6;
+                    Port = p;
+                    return;
                 }
                 catch
                 {
-                    if (tl != null)
-                    {
-                        try { tl.Stop(); } catch { }
-                    }
+                    if (v4 != null) { try { v4.Stop(); } catch { } }
+                    if (v6 != null) { try { v6.Stop(); } catch { } }
                 }
             }
 
-            TcpListener fallback = new TcpListener(IPAddress.Loopback, 0);
-            fallback.Start(32);
-            return fallback;
+            _listenerV4 = new TcpListener(IPAddress.Loopback, 0);
+            _listenerV4.Start(32);
+            Port = ((IPEndPoint)_listenerV4.LocalEndpoint).Port;
+
+            try
+            {
+                _listenerV6 = new TcpListener(IPAddress.IPv6Loopback, Port);
+                _listenerV6.Start(32);
+            }
+            catch
+            {
+                _listenerV6 = null;
+            }
         }
 
         private void CaptureLoop()
@@ -234,7 +266,6 @@ namespace WebTabScreenShare
                 int sleepMs = targetMs - elapsed;
                 if (sleepMs > 0)
                 {
-                    // Sleep in small slices so Stop() or new viewer connection wakes quickly
                     int remaining = sleepMs;
                     while (remaining > 0 && _running)
                     {
@@ -248,13 +279,14 @@ namespace WebTabScreenShare
             }
         }
 
-        private void AcceptLoop()
+        private void AcceptLoop(object state)
         {
+            TcpListener listener = (TcpListener)state;
             while (_running)
             {
                 try
                 {
-                    TcpClient client = _listener.AcceptTcpClient();
+                    TcpClient client = listener.AcceptTcpClient();
                     client.NoDelay = true;
                     lock (_clientsLock)
                     {
@@ -279,16 +311,29 @@ namespace WebTabScreenShare
                 client.SendTimeout = 8000;
                 NetworkStream stream = client.GetStream();
 
-                string requestLine = ReadRequestLine(stream);
-                if (string.IsNullOrEmpty(requestLine))
+                string rawRequest = ReadHttpRequestHeaders(stream);
+                if (string.IsNullOrEmpty(rawRequest))
                     return;
 
-                string[] parts = requestLine.Split(' ');
+                string[] lines = rawRequest.Split(new string[] { "\r\n" }, StringSplitOptions.None);
+                if (lines.Length == 0) return;
+
+                string[] parts = lines[0].Split(' ');
                 string path = parts.Length >= 2 ? parts[1] : "/";
                 int qIdx = path.IndexOf('?');
                 if (qIdx >= 0) path = path.Substring(0, qIdx);
 
-                if (path == "/" || path == "/index.html")
+                if (path == "/ws")
+                {
+                    string wsKey = ExtractHeader(lines, "Sec-WebSocket-Key");
+                    if (!string.IsNullOrEmpty(wsKey))
+                    {
+                        HandleWebSocketStream(client, stream, wsKey);
+                        return;
+                    }
+                    SendSimpleStatus(stream, "400 Bad Request", "text/plain", "Missing WebSocket key");
+                }
+                else if (path == "/" || path == "/index.html")
                 {
                     SendHtmlResponse(stream, BuildViewerHtml());
                 }
@@ -335,9 +380,9 @@ namespace WebTabScreenShare
             }
         }
 
-        private static string ReadRequestLine(NetworkStream stream)
+        private static string ReadHttpRequestHeaders(NetworkStream stream)
         {
-            byte[] buffer = new byte[4096];
+            byte[] buffer = new byte[8192];
             int total = 0;
             while (total < buffer.Length)
             {
@@ -345,7 +390,6 @@ namespace WebTabScreenShare
                 if (n <= 0) break;
                 total += n;
 
-                // Stop as soon as we see end of HTTP headers (\r\n\r\n)
                 if (total >= 4)
                 {
                     for (int i = Math.Max(0, total - n - 3); i <= total - 4; i++)
@@ -353,18 +397,143 @@ namespace WebTabScreenShare
                         if (buffer[i] == '\r' && buffer[i + 1] == '\n' &&
                             buffer[i + 2] == '\r' && buffer[i + 3] == '\n')
                         {
-                            string all = Encoding.ASCII.GetString(buffer, 0, total);
-                            int lineEnd = all.IndexOf("\r\n", StringComparison.Ordinal);
-                            return lineEnd > 0 ? all.Substring(0, lineEnd) : all;
+                            return Encoding.ASCII.GetString(buffer, 0, total);
                         }
                     }
                 }
             }
 
             if (total == 0) return null;
-            string fallback = Encoding.ASCII.GetString(buffer, 0, total);
-            int idx = fallback.IndexOf("\r\n", StringComparison.Ordinal);
-            return idx > 0 ? fallback.Substring(0, idx) : fallback;
+            return Encoding.ASCII.GetString(buffer, 0, total);
+        }
+
+        private static string ExtractHeader(string[] lines, string headerName)
+        {
+            string prefix = headerName + ":";
+            for (int i = 1; i < lines.Length; i++)
+            {
+                if (lines[i].StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return lines[i].Substring(prefix.Length).Trim();
+                }
+            }
+            return null;
+        }
+
+        private void HandleWebSocketStream(TcpClient client, NetworkStream stream, string secWebSocketKey)
+        {
+            string acceptKey;
+            using (SHA1 sha1 = SHA1.Create())
+            {
+                byte[] hash = sha1.ComputeHash(Encoding.ASCII.GetBytes(secWebSocketKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
+                acceptKey = Convert.ToBase64String(hash);
+            }
+
+            string handshake =
+                "HTTP/1.1 101 Switching Protocols\r\n" +
+                "Upgrade: websocket\r\n" +
+                "Connection: Upgrade\r\n" +
+                "Sec-WebSocket-Accept: " + acceptKey + "\r\n\r\n";
+
+            byte[] hsBytes = Encoding.ASCII.GetBytes(handshake);
+            stream.Write(hsBytes, 0, hsBytes.Length);
+            stream.Flush();
+
+            client.ReceiveTimeout = 0;
+            client.SendTimeout = 5000;
+
+            Interlocked.Increment(ref _streamClientCount);
+            try
+            {
+                long lastSentSeq = -1;
+                byte[] drainBuf = new byte[256];
+
+                while (_running && client.Connected)
+                {
+                    // Drain any client pings/close frames cleanly without blocking
+                    try
+                    {
+                        while (stream.DataAvailable)
+                        {
+                            int r = stream.Read(drainBuf, 0, drainBuf.Length);
+                            if (r <= 0) return;
+                            // Close frame opcode (0x08)
+                            if ((drainBuf[0] & 0x0F) == 0x08) return;
+                        }
+                    }
+                    catch
+                    {
+                        return;
+                    }
+
+                    byte[] frameBytes = null;
+                    lock (_frameLock)
+                    {
+                        while (_running && (!_sharing || _latestJpeg == null || _frameSeq == lastSentSeq))
+                        {
+                            Monitor.Wait(_frameLock, 350);
+                            if (!_running) break;
+                            if (stream.DataAvailable) break;
+                        }
+
+                        if (!_running) break;
+                        if (!_sharing || _latestJpeg == null || _frameSeq == lastSentSeq)
+                            continue;
+
+                        frameBytes = _latestJpeg;
+                        lastSentSeq = _frameSeq;
+                    }
+
+                    if (frameBytes != null && frameBytes.Length > 0)
+                    {
+                        WriteWebSocketBinaryFrame(stream, frameBytes);
+                    }
+                }
+            }
+            catch
+            {
+                // Tab closed or WebSocket disconnected
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _streamClientCount);
+            }
+        }
+
+        private static void WriteWebSocketBinaryFrame(NetworkStream stream, byte[] payload)
+        {
+            int len = payload.Length;
+            byte[] header;
+            if (len <= 125)
+            {
+                header = new byte[2];
+                header[0] = 0x82; // FIN + binary frame
+                header[1] = (byte)len;
+            }
+            else if (len <= 65535)
+            {
+                header = new byte[4];
+                header[0] = 0x82;
+                header[1] = 126;
+                header[2] = (byte)((len >> 8) & 0xFF);
+                header[3] = (byte)(len & 0xFF);
+            }
+            else
+            {
+                header = new byte[10];
+                header[0] = 0x82;
+                header[1] = 127;
+                ulong ulen = (ulong)len;
+                for (int i = 0; i < 8; i++)
+                {
+                    header[9 - i] = (byte)(ulen & 0xFF);
+                    ulen >>= 8;
+                }
+            }
+
+            stream.Write(header, 0, header.Length);
+            stream.Write(payload, 0, payload.Length);
+            stream.Flush();
         }
 
         private byte[] GetLatestJpegSnapshot()
@@ -404,13 +573,7 @@ namespace WebTabScreenShare
                             Monitor.Wait(_frameLock, 500);
                         }
 
-                        if (!_running) break;
-
-                        if (!_sharing)
-                        {
-                            // Wait cleanly if paused; let viewer status poller show paused UI
-                            break;
-                        }
+                        if (!_running || !_sharing) break;
 
                         frameBytes = _latestJpeg;
                         lastSentSeq = _frameSeq;
@@ -518,6 +681,10 @@ namespace WebTabScreenShare
 
         private static string BuildViewerHtml()
         {
+            // Minimal, instant-complete page using WebSocket -> <canvas> so:
+            // 1. Chrome finishes page load immediately (readyState === "complete", zero tab spinner)
+            // 2. Zero misleading DOM text ("Waiting for screen share...", etc.) in Chrome's PageContentAgent
+            // 3. Full-resolution GPU-composited <canvas> pixels captured cleanly by Gemini in Chrome & Live
             return @"<!DOCTYPE html>
 <html lang=""en"">
 <head>
@@ -531,197 +698,106 @@ namespace WebTabScreenShare
     width: 100%;
     height: 100%;
     background: #0b0d12;
-    color: #e2e8f0;
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     overflow: hidden;
-    user-select: none;
   }
-  #stage {
+  main {
     width: 100vw;
     height: 100vh;
     display: flex;
     align-items: center;
     justify-content: center;
-    position: relative;
   }
-  #stream {
+  canvas {
     width: 100%;
     height: 100%;
     object-fit: contain;
     display: block;
     background: #0b0d12;
   }
-  #stream.hidden {
-    display: none;
-  }
-  #overlay {
-    position: absolute;
-    inset: 0;
-    display: none;
-    align-items: center;
-    justify-content: center;
-    background: #0b0d12;
-    text-align: center;
-    padding: 24px;
-  }
-  #overlay.visible {
-    display: flex;
-  }
-  .card {
-    background: #141821;
-    border: 1px solid #262d3d;
-    border-radius: 16px;
-    padding: 28px 34px;
-    max-width: 420px;
-    box-shadow: 0 20px 50px rgba(0,0,0,0.45);
-  }
-  .card h1 {
-    font-size: 18px;
-    font-weight: 600;
-    margin-bottom: 8px;
-    color: #f8fafc;
-  }
-  .card p {
-    font-size: 13.5px;
-    color: #94a3b8;
-    line-height: 1.5;
-  }
-  #hud {
-    position: fixed;
-    top: 14px;
-    right: 14px;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    background: rgba(17, 20, 28, 0.82);
-    backdrop-filter: blur(10px);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    border-radius: 999px;
-    padding: 6px 12px;
-    font-size: 12px;
-    color: #cbd5e1;
-    opacity: 0;
-    transition: opacity 0.35s ease;
-    pointer-events: none;
-    z-index: 10;
-  }
-  #hud.show {
-    opacity: 1;
-  }
-  .dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: #22c55e;
-    box-shadow: 0 0 8px rgba(34, 197, 94, 0.8);
-  }
-  .dot.paused {
-    background: #f59e0b;
-    box-shadow: none;
-  }
-  .dot.offline {
-    background: #ef4444;
-    box-shadow: none;
-  }
 </style>
 </head>
 <body>
-  <div id=""stage"">
-    <img id=""stream"" src=""/stream"" alt=""Live local screen share"">
-    <div id=""overlay"">
-      <div class=""card"">
-        <h1 id=""ov-title"">Waiting for screen share...</h1>
-        <p id=""ov-sub"">Keep WebTab Screen Share running locally. This tab reconnects automatically.</p>
-      </div>
-    </div>
-  </div>
-  <div id=""hud"">
-    <span id=""hud-dot"" class=""dot""></span>
-    <span id=""hud-text"">LIVE · Local</span>
-  </div>
+  <main>
+    <canvas id=""screen""></canvas>
+  </main>
 <script>
 (function() {
-  var img = document.getElementById('stream');
-  var overlay = document.getElementById('overlay');
-  var ovTitle = document.getElementById('ov-title');
-  var ovSub = document.getElementById('ov-sub');
-  var hud = document.getElementById('hud');
-  var hudDot = document.getElementById('hud-dot');
-  var hudText = document.getElementById('hud-text');
-
-  var hideTimer = null;
-  var streamActive = true;
+  var canvas = document.getElementById('screen');
+  var ctx = canvas.getContext('2d', { alpha: false });
+  var ws = null;
+  var decoding = false;
+  var pendingBlob = null;
   var reconnectTimer = null;
 
-  function showHudBriefly() {
-    hud.classList.add('show');
-    if (hideTimer) clearTimeout(hideTimer);
-    hideTimer = setTimeout(function() {
-      hud.classList.remove('show');
-    }, 1800);
+  function drawBlob(blob) {
+    if (decoding) {
+      pendingBlob = blob;
+      return;
+    }
+    decoding = true;
+    createImageBitmap(blob).then(function(bmp) {
+      if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+        canvas.width = bmp.width;
+        canvas.height = bmp.height;
+      }
+      ctx.drawImage(bmp, 0, 0);
+      bmp.close();
+      decoding = false;
+      if (pendingBlob) {
+        var next = pendingBlob;
+        pendingBlob = null;
+        drawBlob(next);
+      }
+    }).catch(function() {
+      decoding = false;
+    });
   }
 
-  document.addEventListener('mousemove', showHudBriefly);
-
-  function showOverlay(title, sub, dotClass) {
-    ovTitle.textContent = title;
-    ovSub.textContent = sub;
-    overlay.classList.add('visible');
-    img.classList.add('hidden');
-    hudDot.className = 'dot ' + dotClass;
+  function loadInitialFrame() {
+    fetch('/frame.jpg?t=' + Date.now(), { cache: 'no-store' })
+      .then(function(r) { return r.ok ? r.blob() : null; })
+      .then(function(blob) { if (blob) drawBlob(blob); })
+      .catch(function() {});
   }
 
-  function hideOverlay() {
-    overlay.classList.remove('visible');
-    img.classList.remove('hidden');
-    hudDot.className = 'dot';
+  function connectWs() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    ws = new WebSocket(proto + location.host + '/ws');
+    ws.binaryType = 'blob';
+
+    ws.onmessage = function(ev) {
+      if (ev.data instanceof Blob) {
+        drawBlob(ev.data);
+      }
+    };
+
+    ws.onclose = function() {
+      scheduleReconnect();
+    };
+
+    ws.onerror = function() {
+      try { ws.close(); } catch (e) {}
+    };
   }
 
-  function reconnectStream() {
+  function scheduleReconnect() {
     if (reconnectTimer) return;
     reconnectTimer = setTimeout(function() {
       reconnectTimer = null;
-      img.src = '/stream?t=' + Date.now();
-    }, 600);
+      connectWs();
+    }, 900);
   }
 
-  img.addEventListener('load', function() {
-    streamActive = true;
-    hideOverlay();
+  window.addEventListener('load', function() {
+    // Start streaming right after Chrome marks the page fully loaded
+    setTimeout(function() {
+      loadInitialFrame();
+      connectWs();
+    }, 40);
   });
-
-  img.addEventListener('error', function() {
-    streamActive = false;
-    reconnectStream();
-  });
-
-  async function pollStatus() {
-    try {
-      var res = await fetch('/status', { cache: 'no-store' });
-      if (!res.ok) throw new Error('offline');
-      var data = await res.json();
-      if (!data.sharing) {
-        showOverlay('Screen Sharing Paused', 'Click Resume in WebTab Screen Share to continue streaming.', 'paused');
-        hudText.textContent = 'Paused';
-        streamActive = false;
-      } else {
-        var shieldNote = data.shieldActive ? ' · Anti-Loop Shield' : '';
-        hudText.textContent = 'LIVE · ' + data.source + shieldNote;
-        if (!streamActive) {
-          streamActive = true;
-          img.src = '/stream?t=' + Date.now();
-          hideOverlay();
-        }
-      }
-    } catch (e) {
-      streamActive = false;
-      showOverlay('WebTab Screen Share Closed', 'Start WebTab Screen Share again to resume viewing your screen here.', 'offline');
-      hudText.textContent = 'Disconnected';
-    }
-  }
-
-  setInterval(pollStatus, 1500);
-  pollStatus();
 })();
 </script>
 </body>

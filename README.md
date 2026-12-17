@@ -22,7 +22,8 @@
 Gemini in Chrome's live voice chat makes learning hands-free and fast — you can talk back and forth without typing. The catch is that it can only see **Google Chrome tabs**, not desktop apps like **IntelliJ IDEA**, **VS Code**, **Android Studio**, or your full desktop.
 
 **WebTab Screen Share** solves this cleanly and safely:
-- It runs a tiny, ultra-minimal **local-only** server (`http://127.0.0.1:47832`) on your PC.
+- It runs a tiny, ultra-minimal **local-only** server (`http://localhost:47832`, bound strictly to `127.0.0.1` and `::1`) on your PC.
+- Streams live screen frames over a local WebSocket directly onto a full-bleed `<canvas>` (so Chrome finishes page load instantly with zero tab spinner and full compatibility with Gemini in Chrome).
 - Open that link in a Chrome tab and share that tab with Gemini Live.
 - Switch to your IDE or code editor and talk freely while Gemini sees your live screen — with **zero cloud servers**, **zero infinity-mirror loops**, and **one-click Quit**.
 
@@ -50,7 +51,7 @@ When you share your whole screen into a Chrome tab on the same monitor, normal c
 
 | Protection Layer | How It Works |
 | :--- | :--- |
-| **Smart Mask (Default)** | Walks Windows' Z-order (`EnumWindows` + `DWMWA_EXTENDED_FRAME_BOUNDS`) every frame, finds any visible Chrome window displaying `WebTab Screen Share`, subtracts higher windows above it, and paints a calm dark shield card over **only the viewer's visible pixels**. In split-screen (IDE on the left, Chrome on the right), your IDE streams 100% live while the Chrome pane never loops! |
+| **Smart Auto (Default)** | Automatically holds your last clean IDE frame whenever Chrome covers ≥ 55% of the captured monitor (so clicking back to Chrome to talk to Gemini keeps showing your code!), and cleanly masks only the Chrome pane in split-screen so your IDE streams 100% live with zero infinity mirror. |
 | **Hold Last Clean Frame** | Optional mode that freezes the last clean frame whenever the viewer tab comes into view on the captured monitor, so Gemini keeps seeing your code while you glance back at Chrome. |
 | **Control Window Exclusion** | Calls Win32 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` on the WebTab control bar itself so it stays invisible to screen capture. |
 

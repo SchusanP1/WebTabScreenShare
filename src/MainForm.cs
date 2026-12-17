@@ -98,7 +98,7 @@ namespace WebTabScreenShare
             PopulateSources(true);
 
             CaptureSourceItem initial = _cmbSource.SelectedItem as CaptureSourceItem;
-            _server.AntiLoopMode = AntiLoopMode.SmartMask;
+            _server.AntiLoopMode = AntiLoopMode.SmartAuto;
             _server.TargetFps = 15;
             _server.JpegQuality = 86L;
             _server.MaxWidth = 1920;
@@ -187,7 +187,7 @@ namespace WebTabScreenShare
             linkCard.Controls.Add(linkHeader);
 
             _urlLabel = new Label();
-            _urlLabel.Text = "http://127.0.0.1:47832";
+            _urlLabel.Text = "http://localhost:47832";
             _urlLabel.Font = new Font("Consolas", 11f, FontStyle.Bold);
             _urlLabel.ForeColor = Color.FromArgb(147, 197, 253);
             _urlLabel.AutoSize = true;
@@ -271,16 +271,18 @@ namespace WebTabScreenShare
             _cmbAntiLoop.Font = new Font("Segoe UI", 9f);
             _cmbAntiLoop.Items.AddRange(new object[]
             {
-                "Smart Mask (Recommended)",
+                "Smart Auto (Recommended)",
                 "Hold Last Clean Frame",
+                "Smart Mask Only",
                 "Off"
             });
             _cmbAntiLoop.SelectedIndex = 0;
             _cmbAntiLoop.SetBounds(S(14), S(98), colW, S(28));
             _cmbAntiLoop.SelectedIndexChanged += delegate
             {
-                if (_cmbAntiLoop.SelectedIndex == 0) _server.AntiLoopMode = AntiLoopMode.SmartMask;
+                if (_cmbAntiLoop.SelectedIndex == 0) _server.AntiLoopMode = AntiLoopMode.SmartAuto;
                 else if (_cmbAntiLoop.SelectedIndex == 1) _server.AntiLoopMode = AntiLoopMode.HoldLastFrame;
+                else if (_cmbAntiLoop.SelectedIndex == 2) _server.AntiLoopMode = AntiLoopMode.SmartMask;
                 else _server.AntiLoopMode = AntiLoopMode.Off;
             };
             srcCard.Controls.Add(_cmbAntiLoop);
@@ -331,7 +333,7 @@ namespace WebTabScreenShare
             srcCard.Controls.Add(_cmbQuality);
 
             _shieldStateLabel = new Label();
-            _shieldStateLabel.Text = "Shield ready · Local only (127.0.0.1) · 0 tabs connected";
+            _shieldStateLabel.Text = "Shield ready · Local only (localhost) · 0 tabs connected";
             _shieldStateLabel.Font = new Font("Segoe UI", 8.2f);
             _shieldStateLabel.ForeColor = UiColors.TextSecondary;
             _shieldStateLabel.AutoSize = false;

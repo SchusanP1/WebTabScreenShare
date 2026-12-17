@@ -18,8 +18,9 @@ namespace WebTabScreenShare
 
     internal enum AntiLoopMode
     {
-        SmartMask,
+        SmartAuto,
         HoldLastFrame,
+        SmartMask,
         Off
     }
 
@@ -65,7 +66,7 @@ namespace WebTabScreenShare
         {
             _currentPid = (uint)Process.GetCurrentProcess().Id;
             _jpegCodec = FindJpegCodec();
-            AntiLoopMode = AntiLoopMode.SmartMask;
+            AntiLoopMode = AntiLoopMode.SmartAuto;
             JpegQuality = 84L;
             MaxWidth = 1920;
             ShowCursor = true;
@@ -181,17 +182,25 @@ namespace WebTabScreenShare
             bool shieldTriggered = false;
             List<Rectangle> viewerMaskRects = null;
             Region visibleViewerRegion = null;
+            double visibleCoverage = 0.0;
 
             try
             {
                 if (AntiLoopMode != AntiLoopMode.Off)
                 {
-                    visibleViewerRegion = ComputeVisibleViewerRegion(captureBounds, out viewerMaskRects);
+                    visibleViewerRegion = ComputeVisibleViewerRegion(captureBounds, out viewerMaskRects, out visibleCoverage);
                 }
 
-                // If HoldLastFrame mode and the viewer tab is currently visible on this captured monitor,
-                // hold the last clean frame so Gemini keeps seeing the IDE instead of an infinity loop.
-                if (AntiLoopMode == AntiLoopMode.HoldLastFrame && visibleViewerRegion != null && _lastCleanJpeg != null)
+                // HoldLastFrame always holds the last clean frame whenever viewer is visible.
+                // SmartAuto holds the last clean frame whenever Chrome covers >= 55% of the captured monitor
+                // (so clicking back to Chrome / Gemini keeps showing your crisp IDE instead of a blank shield!).
+                bool shouldHoldLastClean =
+                    visibleViewerRegion != null &&
+                    _lastCleanJpeg != null &&
+                    (AntiLoopMode == AntiLoopMode.HoldLastFrame ||
+                     (AntiLoopMode == AntiLoopMode.SmartAuto && visibleCoverage >= 0.55));
+
+                if (shouldHoldLastClean)
                 {
                     return new CapturedFrame
                     {
@@ -216,14 +225,16 @@ namespace WebTabScreenShare
                         if (visibleViewerRegion != null)
                         {
                             shieldTriggered = true;
-                            PaintAntiLoopShield(g, visibleViewerRegion, viewerMaskRects, captureBounds);
+                            bool drawHintCard = (AntiLoopMode == AntiLoopMode.SmartMask) ||
+                                                (visibleCoverage >= 0.55 && _lastCleanJpeg == null);
+                            PaintAntiLoopShield(g, visibleViewerRegion, viewerMaskRects, drawHintCard);
                         }
                     }
 
                     int outW, outH;
                     byte[] jpeg = EncodeJpeg(raw, MaxWidth, JpegQuality, out outW, out outH);
 
-                    if (!shieldTriggered)
+                    if (!shieldTriggered || visibleCoverage < 0.55)
                     {
                         _lastCleanJpeg = jpeg;
                         _lastCleanWidth = outW;
@@ -370,7 +381,7 @@ namespace WebTabScreenShare
         /// Windows strictly above it (like IntelliJ or VS Code) are subtracted so split-screen
         /// or foreground IDEs stream 100% live without any false masking.
         /// </summary>
-        private Region ComputeVisibleViewerRegion(Rectangle monitorBounds, out List<Rectangle> viewerRectsInFrame)
+        private Region ComputeVisibleViewerRegion(Rectangle monitorBounds, out List<Rectangle> viewerRectsInFrame, out double coverageRatio)
         {
             List<Rectangle> foundRects = new List<Rectangle>();
             Region occludedAbove = new Region();
@@ -378,6 +389,7 @@ namespace WebTabScreenShare
             Region combinedVisibleViewer = new Region();
             combinedVisibleViewer.MakeEmpty();
             bool hasAnyVisibleViewer = false;
+            coverageRatio = 0.0;
 
             IntPtr shellWnd = NativeMethods.GetShellWindow();
 
@@ -456,10 +468,26 @@ namespace WebTabScreenShare
                 return null;
             }
 
+            // Compute exact unoccluded area coverage relative to monitor area
+            double monitorArea = (double)monitorBounds.Width * (double)monitorBounds.Height;
+            if (monitorArea > 0)
+            {
+                using (Matrix id = new Matrix())
+                {
+                    RectangleF[] scans = combinedVisibleViewer.GetRegionScans(id);
+                    double visArea = 0.0;
+                    for (int i = 0; i < scans.Length; i++)
+                    {
+                        visArea += (double)scans[i].Width * (double)scans[i].Height;
+                    }
+                    coverageRatio = visArea / monitorArea;
+                }
+            }
+
             return combinedVisibleViewer;
         }
 
-        private void PaintAntiLoopShield(Graphics g, Region visibleViewerRegion, List<Rectangle> viewerRects, Rectangle monitorBounds)
+        private void PaintAntiLoopShield(Graphics g, Region visibleViewerRegion, List<Rectangle> viewerRects, bool drawHintCard)
         {
             GraphicsState state = g.Save();
             try
@@ -467,43 +495,42 @@ namespace WebTabScreenShare
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.SetClip(visibleViewerRegion, CombineMode.Replace);
 
-                // Clean calm dark surface — zero recursion, easy on Gemini's vision model
+                // Clean calm dark slate surface — zero recursion, zero distracting text in split-screen
                 using (SolidBrush bg = new SolidBrush(Color.FromArgb(18, 21, 28)))
                 {
                     g.FillRegion(bg, visibleViewerRegion);
                 }
 
-                // Draw subtle border & centered status badge inside each masked viewer rect
-                if (viewerRects != null)
+                if (drawHintCard && viewerRects != null)
                 {
                     for (int i = 0; i < viewerRects.Count; i++)
                     {
                         Rectangle r = viewerRects[i];
-                        if (r.Width < 200 || r.Height < 120) continue;
+                        if (r.Width < 260 || r.Height < 140) continue;
 
                         float cardW = Math.Min(460f, r.Width - 40f);
-                        float cardH = 112f;
+                        float cardH = 104f;
                         float cx = r.Left + (r.Width - cardW) / 2f;
                         float cy = r.Top + (r.Height - cardH) / 2f;
 
                         using (GraphicsPath card = IconHelper.CreateRoundedRect(cx, cy, cardW, cardH, 14f))
-                        using (SolidBrush cardFill = new SolidBrush(Color.FromArgb(28, 33, 44)))
-                        using (Pen cardBorder = new Pen(Color.FromArgb(51, 65, 85), 1.5f))
+                        using (SolidBrush cardFill = new SolidBrush(Color.FromArgb(26, 31, 42)))
+                        using (Pen cardBorder = new Pen(Color.FromArgb(48, 60, 80), 1.5f))
                         {
                             g.FillPath(cardFill, card);
                             g.DrawPath(cardBorder, card);
                         }
 
-                        using (Font titleFont = new Font("Segoe UI", 14f, FontStyle.Bold))
-                        using (Font subFont = new Font("Segoe UI", 10.5f, FontStyle.Regular))
-                        using (SolidBrush titleBrush = new SolidBrush(Color.FromArgb(241, 245, 249)))
+                        using (Font titleFont = new Font("Segoe UI", 13f, FontStyle.Bold))
+                        using (Font subFont = new Font("Segoe UI", 10f, FontStyle.Regular))
+                        using (SolidBrush titleBrush = new SolidBrush(Color.FromArgb(226, 232, 240)))
                         using (SolidBrush subBrush = new SolidBrush(Color.FromArgb(148, 163, 184)))
                         using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                         {
-                            g.DrawString("Anti-Loop Shield Active", titleFont, titleBrush,
-                                new RectangleF(cx + 16, cy + 18, cardW - 32, 34), sf);
-                            g.DrawString("Viewer tab hidden to stop infinity mirror.\nSwitch to your IDE or app to stream live.", subFont, subBrush,
-                                new RectangleF(cx + 16, cy + 52, cardW - 32, 46), sf);
+                            g.DrawString("Switch to your IDE or another display", titleFont, titleBrush,
+                                new RectangleF(cx + 16, cy + 16, cardW - 32, 32), sf);
+                            g.DrawString("Anti-loop shield is hiding this viewer window.\nYour code will appear here automatically.", subFont, subBrush,
+                                new RectangleF(cx + 16, cy + 48, cardW - 32, 42), sf);
                         }
                     }
                 }
