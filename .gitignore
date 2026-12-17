@@ -1,0 +1,39 @@
+# Build outputs & generated binary assets
+*.exe
+*.dll
+*.pdb
+*.ico
+bin/
+obj/
+dist/
+build/
+
+# Personal settings, logs, caches, and environment files
+*.log
+*.tmp
+*.bak
+*.cache
+*.user
+*.suo
+*.env
+.env*
+local_settings.json
+user_config.json
+session*
+profiles/
+tabs/
+browser_data/
+
+# IDE & Editor folders
+.vs/
+.vscode/
+.idea/
+*.iml
+
+# OS generated files
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+.DS_Store
