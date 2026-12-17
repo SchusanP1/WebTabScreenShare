@@ -77,18 +77,36 @@ namespace WebTabScreenShare
             List<CaptureSourceItem> list = new List<CaptureSourceItem>();
             Screen[] screens = Screen.AllScreens;
 
+            // Order displays intuitively: Primary display first as Display 1, then Secondary displays
+            List<int> orderedIndices = new List<int>();
             for (int i = 0; i < screens.Length; i++)
             {
-                Screen sc = screens[i];
-                string primaryTag = sc.Primary ? " (Primary)" : "";
+                if (screens[i].Primary) orderedIndices.Add(i);
+            }
+            for (int i = 0; i < screens.Length; i++)
+            {
+                if (!screens[i].Primary) orderedIndices.Add(i);
+            }
+
+            for (int n = 0; n < orderedIndices.Count; n++)
+            {
+                int idx = orderedIndices[n];
+                Screen sc = screens[idx];
+                string posTag = "";
+                if (screens.Length > 1)
+                {
+                    if (sc.Bounds.Left < 0) posTag = " · Left";
+                    else if (sc.Bounds.Left > 0) posTag = " · Right";
+                }
+                string primaryTag = sc.Primary ? " (Primary" + posTag + ")" : " (Secondary" + posTag + ")";
                 string label = string.Format("Display {0} - {1}x{2}{3}",
-                    i + 1, sc.Bounds.Width, sc.Bounds.Height, primaryTag);
+                    n + 1, sc.Bounds.Width, sc.Bounds.Height, primaryTag);
                 list.Add(new CaptureSourceItem
                 {
                     Kind = CaptureSourceKind.SingleMonitor,
-                    MonitorIndex = i,
+                    MonitorIndex = idx,
                     DisplayName = label,
-                    ShortLabel = string.Format("Display {0}", i + 1)
+                    ShortLabel = string.Format("Display {0}", n + 1)
                 });
             }
 

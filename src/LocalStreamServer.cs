@@ -793,11 +793,10 @@ namespace WebTabScreenShare
 
         private string BuildViewerHtml()
         {
-            // Zero-reload, instant-complete live viewer:
-            // - Renders incoming 15 FPS WebSocket JPEG frames onto a software-backed <canvas> AND pipes into a live <video>
-            // - Includes a hover-only "Keep Awake (PiP)" button that pops out Chrome Picture-in-Picture so Chrome NEVER
-            //   pauses the tab when you switch tabs or cover Chrome with IntelliJ/VS Code (same fix as OBS tab-pause!)
-            // - Works on both desktop Chrome and phone browsers (Android/iOS) over laptop hotspot / Wi-Fi!
+            // 100% pure zero-text viewer page:
+            // - ZERO visible or hidden text/buttons in the DOM so AI page readers never get distracted by UI labels
+            // - Instant-complete page load (zero tab spinner) + live 15 FPS WebSocket -> GPU-composited <canvas>
+            // - Works on desktop Chrome and phone browsers (Android/iOS) over laptop hotspot / Wi-Fi
             return @"<!DOCTYPE html>
 <html lang=""en"">
 <head>
@@ -808,7 +807,7 @@ namespace WebTabScreenShare
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { width: 100%; height: 100%; background: #0b0d12; overflow: hidden; }
-  #screen, #liveVideo {
+  canvas {
     position: fixed;
     inset: 0;
     width: 100vw;
@@ -817,81 +816,18 @@ namespace WebTabScreenShare
     display: block;
     background: #0b0d12;
   }
-  #liveVideo { opacity: 0.001; pointer-events: none; z-index: 1; }
-  #screen { z-index: 2; }
-  #pipBtn {
-    position: fixed;
-    right: 16px;
-    bottom: 16px;
-    z-index: 10;
-    border: 1px solid rgba(255,255,255,0.16);
-    background: rgba(17, 20, 28, 0.85);
-    color: #e2e8f0;
-    font: 600 12px/1 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-    padding: 9px 14px;
-    border-radius: 999px;
-    cursor: pointer;
-    opacity: 0;
-    transition: opacity 0.25s ease;
-    backdrop-filter: blur(8px);
-  }
-  #pipBtn.visible { opacity: 1; }
-  #pipBtn:hover { background: rgba(37, 99, 235, 0.92); border-color: rgba(96, 165, 250, 0.8); }
 </style>
 </head>
 <body>
-  <video id=""liveVideo"" muted autoplay playsinline></video>
   <canvas id=""screen""></canvas>
-  <button id=""pipBtn"" type=""button"" hidden>Keep Awake (PiP)</button>
 <script>
 (function() {
   var canvas = document.getElementById('screen');
-  var ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
-  var liveVideo = document.getElementById('liveVideo');
-  var pipBtn = document.getElementById('pipBtn');
-
+  var ctx = canvas.getContext('2d', { alpha: false });
   var ws = null;
   var decoding = false;
   var pendingBlob = null;
   var reconnectTimer = null;
-  var videoStreamReady = false;
-  var hideBtnTimer = null;
-
-  function setupVideoStream() {
-    if (videoStreamReady) return;
-    try {
-      if (canvas.captureStream && canvas.width > 0 && canvas.height > 0) {
-        liveVideo.srcObject = canvas.captureStream(15);
-        var p = liveVideo.play();
-        if (p && p.catch) p.catch(function() {});
-        videoStreamReady = true;
-        if (document.pictureInPictureEnabled && liveVideo.requestPictureInPicture) {
-          pipBtn.hidden = false;
-        }
-      }
-    } catch (e) {}
-  }
-
-  function showPipBtnBriefly() {
-    if (pipBtn.hidden) return;
-    pipBtn.classList.add('visible');
-    if (hideBtnTimer) clearTimeout(hideBtnTimer);
-    hideBtnTimer = setTimeout(function() {
-      pipBtn.classList.remove('visible');
-    }, 2400);
-  }
-
-  document.addEventListener('mousemove', showPipBtnBriefly);
-
-  pipBtn.addEventListener('click', function() {
-    try {
-      if (document.pictureInPictureElement) {
-        document.exitPictureInPicture().catch(function() {});
-      } else if (liveVideo.requestPictureInPicture) {
-        liveVideo.requestPictureInPicture().catch(function() {});
-      }
-    } catch (e) {}
-  });
 
   function drawBlob(blob) {
     if (decoding) { pendingBlob = blob; return; }
@@ -903,7 +839,6 @@ namespace WebTabScreenShare
       }
       ctx.drawImage(bmp, 0, 0);
       bmp.close();
-      setupVideoStream();
       decoding = false;
       if (pendingBlob) {
         var next = pendingBlob;

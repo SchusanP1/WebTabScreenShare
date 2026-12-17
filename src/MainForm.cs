@@ -451,16 +451,8 @@ namespace WebTabScreenShare
             }
             else
             {
-                // Prefer primary display on startup
-                Screen[] screens = Screen.AllScreens;
-                for (int i = 0; i < screens.Length && i < sources.Count; i++)
-                {
-                    if (screens[i].Primary)
-                    {
-                        chosenIndex = i;
-                        break;
-                    }
-                }
+                // EnumerateSources places the Primary display first at index 0
+                chosenIndex = 0;
             }
 
             if (_cmbSource.Items.Count > 0)
