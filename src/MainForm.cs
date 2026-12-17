@@ -24,6 +24,7 @@ namespace WebTabScreenShare
         private RoundedButton _btnRefreshSources;
         private ComboBox _cmbAntiLoop;
         private ComboBox _cmbQuality;
+        private CheckBox _chkGeminiSync;
         private Label _shieldStateLabel;
         private RoundedButton _btnToggleShare;
         private RoundedButton _btnQuit;
@@ -48,7 +49,7 @@ namespace WebTabScreenShare
             ForeColor = UiColors.TextPrimary;
             DoubleBuffered = true;
             ShowInTaskbar = true;
-            Size = new Size(S(406), S(438));
+            Size = new Size(S(406), S(468));
             Icon = IconHelper.CreateAppIcon(32);
 
             BuildMinimalUi();
@@ -218,7 +219,7 @@ namespace WebTabScreenShare
 
             // ---- Card 2: Screen & Anti-Loop Controls ----
             RoundedCardPanel srcCard = new RoundedCardPanel();
-            srcCard.SetBounds(pad, S(182), contentW, S(176));
+            srcCard.SetBounds(pad, S(182), contentW, S(206));
 
             Label srcLabel = new Label();
             srcLabel.Text = "SCREEN OR APP WINDOW TO SHARE";
@@ -332,18 +333,32 @@ namespace WebTabScreenShare
             };
             srcCard.Controls.Add(_cmbQuality);
 
+            _chkGeminiSync = new CheckBox();
+            _chkGeminiSync.Text = "Gemini Auto-Sync (auto-updates Gemini when screen changes)";
+            _chkGeminiSync.Checked = true;
+            _chkGeminiSync.ForeColor = UiColors.TextPrimary;
+            _chkGeminiSync.BackColor = UiColors.BgCard;
+            _chkGeminiSync.Font = new Font("Segoe UI", 8.5f);
+            _chkGeminiSync.AutoSize = true;
+            _chkGeminiSync.Location = new Point(S(14), S(138));
+            _chkGeminiSync.CheckedChanged += delegate
+            {
+                _server.GeminiAutoSync = _chkGeminiSync.Checked;
+            };
+            srcCard.Controls.Add(_chkGeminiSync);
+
             _shieldStateLabel = new Label();
             _shieldStateLabel.Text = "Shield ready · Local only (localhost) · 0 tabs connected";
             _shieldStateLabel.Font = new Font("Segoe UI", 8.2f);
             _shieldStateLabel.ForeColor = UiColors.TextSecondary;
             _shieldStateLabel.AutoSize = false;
-            _shieldStateLabel.SetBounds(S(14), S(138), contentW - S(28), S(24));
+            _shieldStateLabel.SetBounds(S(14), S(168), contentW - S(28), S(24));
             srcCard.Controls.Add(_shieldStateLabel);
 
             Controls.Add(srcCard);
 
             // ---- Bottom Controls: Pause/Resume | Quit ----
-            int bottomY = S(374);
+            int bottomY = S(404);
             int btnH = S(40);
             int gap = S(10);
             int quitW = S(124);
