@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
@@ -15,6 +16,7 @@ namespace WebTabScreenShare
         private readonly ScreenCapturer _capturer;
         private readonly object _frameLock = new object();
         private readonly object _clientsLock = new object();
+        private readonly object _listenerLock = new object();
         private readonly List<TcpClient> _activeClients = new List<TcpClient>();
 
         private TcpListener _listenerV4;
@@ -25,9 +27,9 @@ namespace WebTabScreenShare
 
         private volatile bool _running;
         private volatile bool _sharing;
+        private volatile bool _allowLanAccess;
         private volatile int _targetFps = 15;
         private volatile bool _lastShieldActive;
-        private volatile bool _geminiAutoSync = true;
         private int _streamClientCount;
 
         private CaptureSourceItem _currentSource;
@@ -36,19 +38,27 @@ namespace WebTabScreenShare
         private int _latestHeight;
         private long _frameSeq;
 
-        // Content change & Gemini Auto-Sync state
-        private long _syncVersion = 1;
-        private long _lastSyncedHash;
-        private int _lastSyncedLen;
-        private long _lastChangeDetectedTicks;
-        private long _lastSyncTriggeredTicks;
-        private bool _hasPendingSyncChange;
-        private long _lastViewerSeenTicks;
-
         public int Port { get; private set; }
+
         public string Url
         {
             get { return string.Format("http://localhost:{0}", Port); }
+        }
+
+        public bool AllowLanAccess
+        {
+            get { return _allowLanAccess; }
+        }
+
+        public string LanUrl
+        {
+            get
+            {
+                if (!_allowLanAccess) return null;
+                string ip = GetBestLanIpv4();
+                if (string.IsNullOrEmpty(ip)) return null;
+                return string.Format("http://{0}:{1}", ip, Port);
+            }
         }
 
         public bool IsSharing
@@ -62,12 +72,6 @@ namespace WebTabScreenShare
                     Monitor.PulseAll(_frameLock);
                 }
             }
-        }
-
-        public bool GeminiAutoSync
-        {
-            get { return _geminiAutoSync; }
-            set { _geminiAutoSync = value; }
         }
 
         public bool IsShieldActive
@@ -118,9 +122,6 @@ namespace WebTabScreenShare
                 lock (_frameLock)
                 {
                     _currentSource = value;
-                    // Force a Gemini sync shortly after switching capture sources
-                    _hasPendingSyncChange = true;
-                    _lastChangeDetectedTicks = Stopwatch.GetTimestamp();
                 }
             }
         }
@@ -130,17 +131,6 @@ namespace WebTabScreenShare
             _capturer = new ScreenCapturer();
         }
 
-        public void TriggerManualSync()
-        {
-            lock (_frameLock)
-            {
-                _syncVersion++;
-                _hasPendingSyncChange = false;
-                _lastSyncTriggeredTicks = Stopwatch.GetTimestamp();
-                Monitor.PulseAll(_frameLock);
-            }
-        }
-
         public void Start(CaptureSourceItem initialSource, bool startSharingImmediately)
         {
             if (_running) return;
@@ -148,26 +138,28 @@ namespace WebTabScreenShare
             _currentSource = initialSource;
             _sharing = startSharingImmediately;
             _running = true;
-            _lastSyncTriggeredTicks = Stopwatch.GetTimestamp();
 
-            BindLocalhostListeners();
+            BindListeners(false);
 
             _captureThread = new Thread(CaptureLoop);
             _captureThread.IsBackground = true;
             _captureThread.Name = "ScreenCaptureLoop";
             _captureThread.Start();
 
-            _acceptThreadV4 = new Thread(AcceptLoop);
-            _acceptThreadV4.IsBackground = true;
-            _acceptThreadV4.Name = "LocalHttpAcceptV4";
-            _acceptThreadV4.Start(_listenerV4);
+            StartAcceptThreads();
+        }
 
-            if (_listenerV6 != null)
+        public void SetAllowLanAccess(bool enable)
+        {
+            if (_allowLanAccess == enable) return;
+            lock (_listenerLock)
             {
-                _acceptThreadV6 = new Thread(AcceptLoop);
-                _acceptThreadV6.IsBackground = true;
-                _acceptThreadV6.Name = "LocalHttpAcceptV6";
-                _acceptThreadV6.Start(_listenerV6);
+                _allowLanAccess = enable;
+                if (!_running) return;
+
+                StopListenersOnly();
+                BindListeners(enable);
+                StartAcceptThreads();
             }
         }
 
@@ -182,8 +174,10 @@ namespace WebTabScreenShare
                 Monitor.PulseAll(_frameLock);
             }
 
-            try { if (_listenerV4 != null) _listenerV4.Stop(); } catch { }
-            try { if (_listenerV6 != null) _listenerV6.Stop(); } catch { }
+            lock (_listenerLock)
+            {
+                StopListenersOnly();
+            }
 
             lock (_clientsLock)
             {
@@ -200,20 +194,65 @@ namespace WebTabScreenShare
             Stop();
         }
 
-        private void BindLocalhostListeners()
+        private void StopListenersOnly()
         {
-            for (int p = 47832; p <= 47850; p++)
+            try { if (_listenerV4 != null) _listenerV4.Stop(); } catch { }
+            try { if (_listenerV6 != null) _listenerV6.Stop(); } catch { }
+            _listenerV4 = null;
+            _listenerV6 = null;
+        }
+
+        private void StartAcceptThreads()
+        {
+            if (_listenerV4 != null)
             {
+                _acceptThreadV4 = new Thread(AcceptLoop);
+                _acceptThreadV4.IsBackground = true;
+                _acceptThreadV4.Name = "LocalHttpAcceptV4";
+                _acceptThreadV4.Start(_listenerV4);
+            }
+
+            if (_listenerV6 != null)
+            {
+                _acceptThreadV6 = new Thread(AcceptLoop);
+                _acceptThreadV6.IsBackground = true;
+                _acceptThreadV6.Name = "LocalHttpAcceptV6";
+                _acceptThreadV6.Start(_listenerV6);
+            }
+        }
+
+        private void BindListeners(bool allowLan)
+        {
+            IPAddress bindV4 = allowLan ? IPAddress.Any : IPAddress.Loopback;
+
+            // Keep the existing port if we are switching between Localhost and Phone/Hotspot mode
+            int[] candidatePorts;
+            if (Port > 0)
+            {
+                candidatePorts = new int[] { Port, 47832, 47833, 47834, 47835, 47836, 47837, 47838, 47839, 47840 };
+            }
+            else
+            {
+                candidatePorts = new int[20];
+                for (int i = 0; i < 19; i++) candidatePorts[i] = 47832 + i;
+                candidatePorts[19] = 0;
+            }
+
+            for (int i = 0; i < candidatePorts.Length; i++)
+            {
+                int p = candidatePorts[i];
                 TcpListener v4 = null;
                 TcpListener v6 = null;
                 try
                 {
-                    v4 = new TcpListener(IPAddress.Loopback, p);
+                    v4 = new TcpListener(bindV4, p);
                     v4.Start(32);
+                    int actualPort = ((IPEndPoint)v4.LocalEndpoint).Port;
 
                     try
                     {
-                        v6 = new TcpListener(IPAddress.IPv6Loopback, p);
+                        // Also bind IPv6 loopback so http://localhost:<port> never hits IPv6 timeout on Windows
+                        v6 = new TcpListener(IPAddress.IPv6Loopback, actualPort);
                         v6.Start(32);
                     }
                     catch
@@ -224,7 +263,7 @@ namespace WebTabScreenShare
 
                     _listenerV4 = v4;
                     _listenerV6 = v6;
-                    Port = p;
+                    Port = actualPort;
                     return;
                 }
                 catch
@@ -234,42 +273,66 @@ namespace WebTabScreenShare
                 }
             }
 
-            _listenerV4 = new TcpListener(IPAddress.Loopback, 0);
+            _listenerV4 = new TcpListener(bindV4, 0);
             _listenerV4.Start(32);
             Port = ((IPEndPoint)_listenerV4.LocalEndpoint).Port;
+        }
+
+        public static string GetBestLanIpv4()
+        {
+            string hotspotIp = null;
+            string wifiIp = null;
+            string anyPrivateIp = null;
 
             try
             {
-                _listenerV6 = new TcpListener(IPAddress.IPv6Loopback, Port);
-                _listenerV6.Start(32);
-            }
-            catch
-            {
-                _listenerV6 = null;
-            }
-        }
-
-        private static long ComputeFastJpegHash(byte[] data)
-        {
-            if (data == null || data.Length == 0) return 0;
-            unchecked
-            {
-                long hash = 1469598103934665603L;
-                int start = data.Length > 640 ? 600 : 0;
-                int step = Math.Max(1, (data.Length - start) / 512);
-                for (int i = start; i < data.Length; i += step)
+                NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < nics.Length; i++)
                 {
-                    hash ^= data[i];
-                    hash *= 1099511628211L;
-                }
-                return hash;
-            }
-        }
+                    NetworkInterface nic = nics[i];
+                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                    if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                        nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
+                        continue;
 
-        private static double ElapsedSecondsSince(long startTicks)
-        {
-            if (startTicks <= 0) return 999.0;
-            return (Stopwatch.GetTimestamp() - startTicks) / (double)Stopwatch.Frequency;
+                    string desc = (nic.Description ?? "") + " " + (nic.Name ?? "");
+                    if (desc.IndexOf("VirtualBox", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        desc.IndexOf("VMware", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        desc.IndexOf("vEthernet", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        desc.IndexOf("WSL", StringComparison.OrdinalIgnoreCase) >= 0)
+                        continue;
+
+                    IPInterfaceProperties props = nic.GetIPProperties();
+                    for (int j = 0; j < props.UnicastAddresses.Count; j++)
+                    {
+                        UnicastIPAddressInformation uni = props.UnicastAddresses[j];
+                        if (uni.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                        if (IPAddress.IsLoopback(uni.Address)) continue;
+
+                        string ip = uni.Address.ToString();
+                        if (ip.StartsWith("169.254.", StringComparison.Ordinal)) continue;
+
+                        // Windows Mobile Hotspot default IP is 192.168.137.1
+                        if (ip.StartsWith("192.168.137.", StringComparison.Ordinal))
+                        {
+                            hotspotIp = ip;
+                        }
+                        else if (nic.NetworkInterfaceType == NetworkInterfaceType.Wireless80211)
+                        {
+                            if (wifiIp == null) wifiIp = ip;
+                        }
+                        else if (anyPrivateIp == null)
+                        {
+                            anyPrivateIp = ip;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            if (!string.IsNullOrEmpty(hotspotIp)) return hotspotIp;
+            if (!string.IsNullOrEmpty(wifiIp)) return wifiIp;
+            return anyPrivateIp;
         }
 
         private void CaptureLoop()
@@ -294,51 +357,12 @@ namespace WebTabScreenShare
                         if (frame != null && frame.JpegBytes != null && frame.JpegBytes.Length > 0)
                         {
                             _lastShieldActive = frame.ShieldTriggered;
-                            long frameHash = ComputeFastJpegHash(frame.JpegBytes);
-                            int frameLen = frame.JpegBytes.Length;
-
                             lock (_frameLock)
                             {
                                 _latestJpeg = frame.JpegBytes;
                                 _latestWidth = frame.Width;
                                 _latestHeight = frame.Height;
                                 _frameSeq++;
-
-                                // Detect meaningful visual screen changes (typing, scrolling, switching apps)
-                                // and debounce-trigger a seamless Gemini tab sync so Gemini in Chrome refreshes its snapshot!
-                                if (!frame.ShieldTriggered)
-                                {
-                                    bool visuallyChanged =
-                                        _lastSyncedLen == 0 ||
-                                        Math.Abs(frameLen - _lastSyncedLen) > 90 ||
-                                        frameHash != _lastSyncedHash;
-
-                                    if (visuallyChanged)
-                                    {
-                                        if (!_hasPendingSyncChange)
-                                        {
-                                            _hasPendingSyncChange = true;
-                                            _lastChangeDetectedTicks = Stopwatch.GetTimestamp();
-                                        }
-                                        _lastSyncedHash = frameHash;
-                                        _lastSyncedLen = frameLen;
-                                    }
-
-                                    if (_hasPendingSyncChange)
-                                    {
-                                        double sinceLastSync = ElapsedSecondsSince(_lastSyncTriggeredTicks);
-                                        double sinceChange = ElapsedSecondsSince(_lastChangeDetectedTicks);
-
-                                        // Fire a sync once changes settle (~0.9s) or at least every 2.4s during continuous typing
-                                        if (sinceLastSync >= 2.2 && (sinceChange >= 0.9 || sinceLastSync >= 2.8))
-                                        {
-                                            _syncVersion++;
-                                            _hasPendingSyncChange = false;
-                                            _lastSyncTriggeredTicks = Stopwatch.GetTimestamp();
-                                        }
-                                    }
-                                }
-
                                 Monitor.PulseAll(_frameLock);
                             }
                         }
@@ -350,8 +374,7 @@ namespace WebTabScreenShare
                 }
 
                 int viewers = ConnectedViewers;
-                bool recentlyHadViewer = viewers > 0 || ElapsedSecondsSince(Interlocked.Read(ref _lastViewerSeenTicks)) < 4.0;
-                int effectiveFps = recentlyHadViewer ? _targetFps : 2;
+                int effectiveFps = viewers > 0 ? _targetFps : 2;
                 int targetMs = Math.Max(30, 1000 / effectiveFps);
                 int elapsed = (int)sw.ElapsedMilliseconds;
                 int sleepMs = targetMs - elapsed;
@@ -387,8 +410,8 @@ namespace WebTabScreenShare
                 }
                 catch
                 {
-                    if (!_running) break;
-                    Thread.Sleep(50);
+                    // Listener was stopped (either app quit or LAN mode toggled)
+                    break;
                 }
             }
         }
@@ -426,7 +449,6 @@ namespace WebTabScreenShare
                 }
                 else if (path == "/" || path == "/index.html")
                 {
-                    Interlocked.Exchange(ref _lastViewerSeenTicks, Stopwatch.GetTimestamp());
                     SendHtmlResponse(stream, BuildViewerHtml());
                 }
                 else if (path == "/status")
@@ -535,20 +557,13 @@ namespace WebTabScreenShare
             client.SendTimeout = 5000;
 
             Interlocked.Increment(ref _streamClientCount);
-            Interlocked.Exchange(ref _lastViewerSeenTicks, Stopwatch.GetTimestamp());
             try
             {
                 long lastSentSeq = -1;
-                long lastSentSync;
-                lock (_frameLock)
-                {
-                    lastSentSync = _syncVersion;
-                }
                 byte[] drainBuf = new byte[256];
 
                 while (_running && client.Connected)
                 {
-                    Interlocked.Exchange(ref _lastViewerSeenTicks, Stopwatch.GetTimestamp());
                     try
                     {
                         while (stream.DataAvailable)
@@ -564,55 +579,32 @@ namespace WebTabScreenShare
                     }
 
                     byte[] frameBytes = null;
-                    long pendingSyncToSend = -1;
-
                     lock (_frameLock)
                     {
-                        while (_running &&
-                               ((!_sharing || _latestJpeg == null || _frameSeq == lastSentSeq) &&
-                                (_syncVersion == lastSentSync)))
+                        while (_running && (!_sharing || _latestJpeg == null || _frameSeq == lastSentSeq))
                         {
-                            Monitor.Wait(_frameLock, 300);
+                            Monitor.Wait(_frameLock, 350);
                             if (!_running) break;
                             if (stream.DataAvailable) break;
                         }
 
                         if (!_running) break;
+                        if (!_sharing || _latestJpeg == null || _frameSeq == lastSentSeq)
+                            continue;
 
-                        if (_syncVersion != lastSentSync)
-                        {
-                            pendingSyncToSend = _syncVersion;
-                            lastSentSync = _syncVersion;
-                        }
-
-                        if (_sharing && _latestJpeg != null && _frameSeq != lastSentSeq)
-                        {
-                            frameBytes = _latestJpeg;
-                            lastSentSeq = _frameSeq;
-                        }
-                    }
-
-                    if (pendingSyncToSend > 0)
-                    {
-                        string msg = string.Format("{{\"sync\":{0},\"reload\":{1}}}",
-                            pendingSyncToSend, _geminiAutoSync ? "true" : "false");
-                        WriteWebSocketFrame(stream, 0x81, Encoding.UTF8.GetBytes(msg));
-                        if (_geminiAutoSync)
-                        {
-                            // Client is about to execute zero-flash location.replace('/?v=N')
-                            Thread.Sleep(50);
-                        }
+                        frameBytes = _latestJpeg;
+                        lastSentSeq = _frameSeq;
                     }
 
                     if (frameBytes != null && frameBytes.Length > 0)
                     {
-                        WriteWebSocketFrame(stream, 0x82, frameBytes);
+                        WriteWebSocketBinaryFrame(stream, frameBytes);
                     }
                 }
             }
             catch
             {
-                // Tab closed or reloading for Gemini Sync
+                // Tab closed or WebSocket disconnected
             }
             finally
             {
@@ -620,20 +612,20 @@ namespace WebTabScreenShare
             }
         }
 
-        private static void WriteWebSocketFrame(NetworkStream stream, byte opcode, byte[] payload)
+        private static void WriteWebSocketBinaryFrame(NetworkStream stream, byte[] payload)
         {
             int len = payload.Length;
             byte[] header;
             if (len <= 125)
             {
                 header = new byte[2];
-                header[0] = opcode;
+                header[0] = 0x82;
                 header[1] = (byte)len;
             }
             else if (len <= 65535)
             {
                 header = new byte[4];
-                header[0] = opcode;
+                header[0] = 0x82;
                 header[1] = 126;
                 header[2] = (byte)((len >> 8) & 0xFF);
                 header[3] = (byte)(len & 0xFF);
@@ -641,7 +633,7 @@ namespace WebTabScreenShare
             else
             {
                 header = new byte[10];
-                header[0] = opcode;
+                header[0] = 0x82;
                 header[1] = 127;
                 ulong ulen = (ulong)len;
                 for (int i = 0; i < 8; i++)
@@ -728,15 +720,13 @@ namespace WebTabScreenShare
             CaptureSourceItem src = CurrentSource;
             string sourceName = src != null ? EscapeJson(src.ShortLabel) : "None";
             int w, h;
-            long syncV;
             lock (_frameLock)
             {
                 w = _latestWidth;
                 h = _latestHeight;
-                syncV = _syncVersion;
             }
             return string.Format(
-                "{{\"sharing\":{0},\"source\":\"{1}\",\"fps\":{2},\"width\":{3},\"height\":{4},\"shieldActive\":{5},\"viewers\":{6},\"syncVersion\":{7},\"autoSync\":{8}}}",
+                "{{\"sharing\":{0},\"source\":\"{1}\",\"fps\":{2},\"width\":{3},\"height\":{4},\"shieldActive\":{5},\"viewers\":{6},\"lanEnabled\":{7}}}",
                 _sharing ? "true" : "false",
                 sourceName,
                 _targetFps,
@@ -744,8 +734,7 @@ namespace WebTabScreenShare
                 h,
                 _lastShieldActive ? "true" : "false",
                 ConnectedViewers,
-                syncV,
-                _geminiAutoSync ? "true" : "false");
+                _allowLanAccess ? "true" : "false");
         }
 
         private static string EscapeJson(string s)
@@ -804,155 +793,173 @@ namespace WebTabScreenShare
 
         private string BuildViewerHtml()
         {
-            // Embed the latest captured JPEG directly inline in the HTML so:
-            // 1. Every Auto-Sync reload (location.replace('/?v=N')) paints the exact latest frame on byte 1 with ZERO flash!
-            // 2. Chromium's GlicFocusedTabManager receives PrimaryPageChanged + DidFinishLoad + TitleWasSet
-            //    with the brand-new screenshot already painted and ready for GetContextFromFocusedTab!
-            // 3. Between syncs, the WebSocket continuously updates the overlay <canvas> at 15 FPS so the user sees a live feed.
-            byte[] snapshot;
-            long syncV;
-            lock (_frameLock)
-            {
-                snapshot = _latestJpeg;
-                syncV = _syncVersion;
-            }
+            // Zero-reload, instant-complete live viewer:
+            // - Renders incoming 15 FPS WebSocket JPEG frames onto a software-backed <canvas> AND pipes into a live <video>
+            // - Includes a hover-only "Keep Awake (PiP)" button that pops out Chrome Picture-in-Picture so Chrome NEVER
+            //   pauses the tab when you switch tabs or cover Chrome with IntelliJ/VS Code (same fix as OBS tab-pause!)
+            // - Works on both desktop Chrome and phone browsers (Android/iOS) over laptop hotspot / Wi-Fi!
+            return @"<!DOCTYPE html>
+<html lang=""en"">
+<head>
+<meta charset=""utf-8"">
+<meta name=""viewport"" content=""width=device-width, initial-scale=1, maximum-scale=1"">
+<title>WebTab Screen Share</title>
+<link rel=""icon"" href=""data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Crect x='14' y='16' width='36' height='24' rx='4' fill='none' stroke='white' stroke-width='4'/%3E%3Cline x1='24' y1='48' x2='40' y2='48' stroke='white' stroke-width='4' stroke-linecap='round'/%3E%3Ccircle cx='48' cy='18' r='6' fill='%2322c55e'/%3E%3C/svg%3E"">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; background: #0b0d12; overflow: hidden; }
+  #screen, #liveVideo {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    object-fit: contain;
+    display: block;
+    background: #0b0d12;
+  }
+  #liveVideo { opacity: 0.001; pointer-events: none; z-index: 1; }
+  #screen { z-index: 2; }
+  #pipBtn {
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    z-index: 10;
+    border: 1px solid rgba(255,255,255,0.16);
+    background: rgba(17, 20, 28, 0.85);
+    color: #e2e8f0;
+    font: 600 12px/1 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    padding: 9px 14px;
+    border-radius: 999px;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 0.25s ease;
+    backdrop-filter: blur(8px);
+  }
+  #pipBtn.visible { opacity: 1; }
+  #pipBtn:hover { background: rgba(37, 99, 235, 0.92); border-color: rgba(96, 165, 250, 0.8); }
+</style>
+</head>
+<body>
+  <video id=""liveVideo"" muted autoplay playsinline></video>
+  <canvas id=""screen""></canvas>
+  <button id=""pipBtn"" type=""button"" hidden>Keep Awake (PiP)</button>
+<script>
+(function() {
+  var canvas = document.getElementById('screen');
+  var ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+  var liveVideo = document.getElementById('liveVideo');
+  var pipBtn = document.getElementById('pipBtn');
 
-            string inlineImgTag = "";
-            if (snapshot != null && snapshot.Length > 0)
-            {
-                string b64 = Convert.ToBase64String(snapshot);
-                inlineImgTag = "<img id=\"snap\" src=\"data:image/jpeg;base64," + b64 + "\" alt=\"\">";
-            }
+  var ws = null;
+  var decoding = false;
+  var pendingBlob = null;
+  var reconnectTimer = null;
+  var videoStreamReady = false;
+  var hideBtnTimer = null;
 
-            string title = string.Format("WebTab Screen Share · #{0}", syncV);
+  function setupVideoStream() {
+    if (videoStreamReady) return;
+    try {
+      if (canvas.captureStream && canvas.width > 0 && canvas.height > 0) {
+        liveVideo.srcObject = canvas.captureStream(15);
+        var p = liveVideo.play();
+        if (p && p.catch) p.catch(function() {});
+        videoStreamReady = true;
+        if (document.pictureInPictureEnabled && liveVideo.requestPictureInPicture) {
+          pipBtn.hidden = false;
+        }
+      }
+    } catch (e) {}
+  }
 
-            return "<!DOCTYPE html>\n" +
-"<html lang=\"en\">\n" +
-"<head>\n" +
-"<meta charset=\"utf-8\">\n" +
-"<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n" +
-"<title>" + title + "</title>\n" +
-"<link rel=\"icon\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Crect x='14' y='16' width='36' height='24' rx='4' fill='none' stroke='white' stroke-width='4'/%3E%3Cline x1='24' y1='48' x2='40' y2='48' stroke='white' stroke-width='4' stroke-linecap='round'/%3E%3Ccircle cx='48' cy='18' r='6' fill='%2322c55e'/%3E%3C/svg%3E\">\n" +
-"<style>\n" +
-"  * { box-sizing: border-box; margin: 0; padding: 0; }\n" +
-"  html, body { width: 100%; height: 100%; background: #0b0d12; overflow: hidden; }\n" +
-"  #snap, #screen {\n" +
-"    position: fixed;\n" +
-"    inset: 0;\n" +
-"    width: 100vw;\n" +
-"    height: 100vh;\n" +
-"    object-fit: contain;\n" +
-"    display: block;\n" +
-"    background: #0b0d12;\n" +
-"  }\n" +
-"  #screen { opacity: 0; }\n" +
-"  #screen.live { opacity: 1; }\n" +
-"  #keepalive { position: fixed; width: 1px; height: 1px; opacity: 0.001; pointer-events: none; }\n" +
-"</style>\n" +
-"</head>\n" +
-"<body>\n" +
-"  " + inlineImgTag + "\n" +
-"  <canvas id=\"screen\"></canvas>\n" +
-"  <video id=\"keepalive\" muted autoplay playsinline></video>\n" +
-"<script>\n" +
-"(function() {\n" +
-"  var canvas = document.getElementById('screen');\n" +
-"  var ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });\n" +
-"  var keepalive = document.getElementById('keepalive');\n" +
-"  var ws = null;\n" +
-"  var decoding = false;\n" +
-"  var pendingBlob = null;\n" +
-"  var reconnectTimer = null;\n" +
-"  var keepaliveStarted = false;\n" +
-"  var reloading = false;\n" +
-"\n" +
-"  function ensureKeepalive() {\n" +
-"    if (keepaliveStarted) return;\n" +
-"    try {\n" +
-"      if (canvas.captureStream && canvas.width > 0 && canvas.height > 0) {\n" +
-"        keepalive.srcObject = canvas.captureStream(15);\n" +
-"        var p = keepalive.play();\n" +
-"        if (p && p.catch) p.catch(function() {});\n" +
-"        keepaliveStarted = true;\n" +
-"      }\n" +
-"    } catch (e) {}\n" +
-"  }\n" +
-"\n" +
-"  function drawBlob(blob) {\n" +
-"    if (reloading) return;\n" +
-"    if (decoding) { pendingBlob = blob; return; }\n" +
-"    decoding = true;\n" +
-"    createImageBitmap(blob).then(function(bmp) {\n" +
-"      if (canvas.width !== bmp.width || canvas.height !== bmp.height) {\n" +
-"        canvas.width = bmp.width;\n" +
-"        canvas.height = bmp.height;\n" +
-"      }\n" +
-"      ctx.drawImage(bmp, 0, 0);\n" +
-"      bmp.close();\n" +
-"      if (!canvas.classList.contains('live')) canvas.classList.add('live');\n" +
-"      ensureKeepalive();\n" +
-"      decoding = false;\n" +
-"      if (pendingBlob) {\n" +
-"        var next = pendingBlob;\n" +
-"        pendingBlob = null;\n" +
-"        drawBlob(next);\n" +
-"      }\n" +
-"    }).catch(function() { decoding = false; });\n" +
-"  }\n" +
-"\n" +
-"  function handleSyncSignal(msg) {\n" +
-"    if (reloading) return;\n" +
-"    if (msg.reload) {\n" +
-"      reloading = true;\n" +
-"      try { if (ws) ws.close(); } catch (e) {}\n" +
-"      // Zero-history reload embeds the newest screenshot inline and fires PrimaryPageChanged + DidFinishLoad for Gemini\n" +
-"      location.replace('/?v=' + msg.sync);\n" +
-"    } else {\n" +
-"      document.title = 'WebTab Screen Share · #' + msg.sync;\n" +
-"      try { history.replaceState(null, '', '/?v=' + msg.sync); } catch (e) {}\n" +
-"    }\n" +
-"  }\n" +
-"\n" +
-"  function connectWs() {\n" +
-"    if (reloading) return;\n" +
-"    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;\n" +
-"    var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';\n" +
-"    ws = new WebSocket(proto + location.host + '/ws');\n" +
-"    ws.binaryType = 'blob';\n" +
-"    ws.onmessage = function(ev) {\n" +
-"      if (typeof ev.data === 'string') {\n" +
-"        try {\n" +
-"          var msg = JSON.parse(ev.data);\n" +
-"          if (msg && msg.sync) handleSyncSignal(msg);\n" +
-"        } catch (e) {}\n" +
-"      } else if (ev.data instanceof Blob) {\n" +
-"        drawBlob(ev.data);\n" +
-"      }\n" +
-"    };\n" +
-"    ws.onclose = function() { if (!reloading) scheduleReconnect(); };\n" +
-"    ws.onerror = function() { try { ws.close(); } catch (e) {} };\n" +
-"  }\n" +
-"\n" +
-"  function scheduleReconnect() {\n" +
-"    if (reconnectTimer || reloading) return;\n" +
-"    reconnectTimer = setTimeout(function() {\n" +
-"      reconnectTimer = null;\n" +
-"      connectWs();\n" +
-"    }, 800);\n" +
-"  }\n" +
-"\n" +
-"  window.addEventListener('load', function() {\n" +
-"    setTimeout(function() {\n" +
-"      connectWs();\n" +
-"      if (navigator.wakeLock && navigator.wakeLock.request) {\n" +
-"        navigator.wakeLock.request('screen').catch(function() {});\n" +
-"      }\n" +
-"    }, 30);\n" +
-"  });\n" +
-"})();\n" +
-"</script>\n" +
-"</body>\n" +
-"</html>";
+  function showPipBtnBriefly() {
+    if (pipBtn.hidden) return;
+    pipBtn.classList.add('visible');
+    if (hideBtnTimer) clearTimeout(hideBtnTimer);
+    hideBtnTimer = setTimeout(function() {
+      pipBtn.classList.remove('visible');
+    }, 2400);
+  }
+
+  document.addEventListener('mousemove', showPipBtnBriefly);
+
+  pipBtn.addEventListener('click', function() {
+    try {
+      if (document.pictureInPictureElement) {
+        document.exitPictureInPicture().catch(function() {});
+      } else if (liveVideo.requestPictureInPicture) {
+        liveVideo.requestPictureInPicture().catch(function() {});
+      }
+    } catch (e) {}
+  });
+
+  function drawBlob(blob) {
+    if (decoding) { pendingBlob = blob; return; }
+    decoding = true;
+    createImageBitmap(blob).then(function(bmp) {
+      if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+        canvas.width = bmp.width;
+        canvas.height = bmp.height;
+      }
+      ctx.drawImage(bmp, 0, 0);
+      bmp.close();
+      setupVideoStream();
+      decoding = false;
+      if (pendingBlob) {
+        var next = pendingBlob;
+        pendingBlob = null;
+        drawBlob(next);
+      }
+    }).catch(function() { decoding = false; });
+  }
+
+  function loadInitialFrame() {
+    fetch('/frame.jpg?t=' + Date.now(), { cache: 'no-store' })
+      .then(function(r) { return r.ok ? r.blob() : null; })
+      .then(function(blob) { if (blob) drawBlob(blob); })
+      .catch(function() {});
+  }
+
+  function connectWs() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    ws = new WebSocket(proto + location.host + '/ws');
+    ws.binaryType = 'blob';
+    ws.onmessage = function(ev) {
+      if (ev.data instanceof Blob) drawBlob(ev.data);
+    };
+    ws.onclose = function() { scheduleReconnect(); };
+    ws.onerror = function() { try { ws.close(); } catch (e) {} };
+  }
+
+  function scheduleReconnect() {
+    if (reconnectTimer) return;
+    reconnectTimer = setTimeout(function() {
+      reconnectTimer = null;
+      connectWs();
+    }, 800);
+  }
+
+  document.addEventListener('visibilitychange', function() {
+    if (!document.hidden) {
+      loadInitialFrame();
+      connectWs();
+    }
+  });
+
+  window.addEventListener('load', function() {
+    setTimeout(function() {
+      loadInitialFrame();
+      connectWs();
+      if (navigator.wakeLock && navigator.wakeLock.request) {
+        navigator.wakeLock.request('screen').catch(function() {});
+      }
+    }, 30);
+  });
+})();
+</script>
+</body>
+</html>";
         }
     }
 }

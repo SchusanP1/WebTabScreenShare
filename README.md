@@ -59,7 +59,8 @@ When you share your whole screen into a Chrome tab on the same monitor, normal c
 
 ## Full Feature List
 
-- **100% Local & Private (`127.0.0.1` Only)** — Binds exclusively to `IPAddress.Loopback`. Nothing is uploaded or exposed to your LAN or the internet, and no Admin UAC or Windows Firewall popups are triggered.
+- **100% Local by Default (`localhost` Only) + Optional Phone / Hotspot Mode** — Starts bound exclusively to `127.0.0.1` / `::1`. Check **Allow Phone / Hotspot Access** whenever you want to view your laptop screen live on your phone over your laptop's Mobile Hotspot (`http://192.168.137.1:47832`) or home Wi-Fi!
+- **Anti-Pause Chrome Support (Dedicated Window + Picture-in-Picture)** — Clicking **Open in Chrome** opens the viewer in its own dedicated Chrome window (`--new-window`) so switching tabs in your main Chrome window never pauses it, and the viewer includes a hover-only **Keep Awake (PiP)** button to keep Chrome rendering even when another app covers it.
 - **Multi-Monitor & Single-Window Capture** — Switch seamlessly between `Display 1`, `Display 2`, `All Displays Combined`, or capture **a single app window** (`IntelliJ IDEA`, `VS Code`, etc.) directly so personal browser tabs and notifications stay completely private.
 - **Sharp Text Presets for Coding** — Per-Monitor DPI-aware capture with live cursor rendering and three presets:
   - `Sharp IDE (15 FPS)` — High-clarity JPEG up to 1920px wide for crisp code text.

@@ -24,7 +24,9 @@ namespace WebTabScreenShare
         private RoundedButton _btnRefreshSources;
         private ComboBox _cmbAntiLoop;
         private ComboBox _cmbQuality;
-        private CheckBox _chkGeminiSync;
+        private CheckBox _chkPhoneAccess;
+        private Label _phoneUrlLabel;
+        private RoundedButton _btnCopyPhone;
         private Label _shieldStateLabel;
         private RoundedButton _btnToggleShare;
         private RoundedButton _btnQuit;
@@ -49,7 +51,7 @@ namespace WebTabScreenShare
             ForeColor = UiColors.TextPrimary;
             DoubleBuffered = true;
             ShowInTaskbar = true;
-            Size = new Size(S(406), S(468));
+            Size = new Size(S(406), S(496));
             Icon = IconHelper.CreateAppIcon(32);
 
             BuildMinimalUi();
@@ -79,6 +81,7 @@ namespace WebTabScreenShare
             {
                 _copyResetTimer.Stop();
                 _btnCopyLink.Text = "Copy Link";
+                if (_btnCopyPhone != null) _btnCopyPhone.Text = "Copy";
             };
 
             Load += OnFormLoaded;
@@ -219,7 +222,7 @@ namespace WebTabScreenShare
 
             // ---- Card 2: Screen & Anti-Loop Controls ----
             RoundedCardPanel srcCard = new RoundedCardPanel();
-            srcCard.SetBounds(pad, S(182), contentW, S(206));
+            srcCard.SetBounds(pad, S(182), contentW, S(234));
 
             Label srcLabel = new Label();
             srcLabel.Text = "SCREEN OR APP WINDOW TO SHARE";
@@ -333,32 +336,48 @@ namespace WebTabScreenShare
             };
             srcCard.Controls.Add(_cmbQuality);
 
-            _chkGeminiSync = new CheckBox();
-            _chkGeminiSync.Text = "Gemini Auto-Sync (auto-updates Gemini when screen changes)";
-            _chkGeminiSync.Checked = true;
-            _chkGeminiSync.ForeColor = UiColors.TextPrimary;
-            _chkGeminiSync.BackColor = UiColors.BgCard;
-            _chkGeminiSync.Font = new Font("Segoe UI", 8.5f);
-            _chkGeminiSync.AutoSize = true;
-            _chkGeminiSync.Location = new Point(S(14), S(138));
-            _chkGeminiSync.CheckedChanged += delegate
-            {
-                _server.GeminiAutoSync = _chkGeminiSync.Checked;
-            };
-            srcCard.Controls.Add(_chkGeminiSync);
+            _chkPhoneAccess = new CheckBox();
+            _chkPhoneAccess.Text = "Allow Phone / Hotspot Access (Wi-Fi / LAN)";
+            _chkPhoneAccess.Checked = false;
+            _chkPhoneAccess.ForeColor = UiColors.TextPrimary;
+            _chkPhoneAccess.BackColor = UiColors.BgCard;
+            _chkPhoneAccess.Font = new Font("Segoe UI", 8.8f);
+            _chkPhoneAccess.AutoSize = true;
+            _chkPhoneAccess.Location = new Point(S(14), S(138));
+            _chkPhoneAccess.CheckedChanged += OnPhoneAccessChanged;
+            srcCard.Controls.Add(_chkPhoneAccess);
+
+            _phoneUrlLabel = new Label();
+            _phoneUrlLabel.Text = "Off · Local PC only (127.0.0.1)";
+            _phoneUrlLabel.Font = new Font("Consolas", 8.6f);
+            _phoneUrlLabel.ForeColor = UiColors.TextMuted;
+            _phoneUrlLabel.AutoSize = false;
+            _phoneUrlLabel.SetBounds(S(14), S(166), contentW - S(28) - S(64), S(24));
+            srcCard.Controls.Add(_phoneUrlLabel);
+
+            _btnCopyPhone = new RoundedButton();
+            _btnCopyPhone.Text = "Copy";
+            _btnCopyPhone.Font = new Font("Segoe UI Semibold", 8.2f, FontStyle.Regular);
+            _btnCopyPhone.NormalColor = UiColors.NeutralBtn;
+            _btnCopyPhone.HoverColor = UiColors.NeutralBtnHover;
+            _btnCopyPhone.CornerRadius = 6;
+            _btnCopyPhone.Visible = false;
+            _btnCopyPhone.SetBounds(contentW - S(14) - S(58), S(162), S(58), S(24));
+            _btnCopyPhone.Click += delegate { CopyPhoneLinkToClipboard(); };
+            srcCard.Controls.Add(_btnCopyPhone);
 
             _shieldStateLabel = new Label();
             _shieldStateLabel.Text = "Shield ready · Local only (localhost) · 0 tabs connected";
             _shieldStateLabel.Font = new Font("Segoe UI", 8.2f);
             _shieldStateLabel.ForeColor = UiColors.TextSecondary;
             _shieldStateLabel.AutoSize = false;
-            _shieldStateLabel.SetBounds(S(14), S(168), contentW - S(28), S(24));
+            _shieldStateLabel.SetBounds(S(14), S(196), contentW - S(28), S(24));
             srcCard.Controls.Add(_shieldStateLabel);
 
             Controls.Add(srcCard);
 
             // ---- Bottom Controls: Pause/Resume | Quit ----
-            int bottomY = S(404);
+            int bottomY = S(432);
             int btnH = S(40);
             int gap = S(10);
             int quitW = S(124);
@@ -458,12 +477,14 @@ namespace WebTabScreenShare
 
             bool sharing = _server.IsSharing;
             _statusDot.Invalidate();
-            _statusBadgeLabel.Text = sharing ? "LIVE · LOCAL" : "PAUSED";
+            _statusBadgeLabel.Text = sharing
+                ? (_server.AllowLanAccess ? "LIVE · WI-FI / LOCAL" : "LIVE · LOCAL")
+                : "PAUSED";
             _statusBadgeLabel.ForeColor = sharing ? UiColors.LiveGreen : UiColors.WarnAmber;
             _btnToggleShare.Text = sharing ? "Pause Sharing" : "Resume Sharing";
 
             int viewers = _server.ConnectedViewers;
-            string viewerWord = viewers == 1 ? "1 Chrome tab connected" : string.Format("{0} Chrome tabs connected", viewers);
+            string viewerWord = viewers == 1 ? "1 viewer connected" : string.Format("{0} viewers connected", viewers);
 
             if (!sharing)
             {
@@ -495,7 +516,8 @@ namespace WebTabScreenShare
                 string chromePath = FindChromeExecutable();
                 if (!string.IsNullOrEmpty(chromePath))
                 {
-                    string args = "--disable-backgrounding-occluded-windows --disable-features=CalculateNativeWinOcclusion \"" + url + "\"";
+                    // Open in its own dedicated Chrome window so switching tabs in your main Chrome window never pauses it!
+                    string args = "--new-window --disable-backgrounding-occluded-windows --disable-features=CalculateNativeWinOcclusion \"" + url + "\"";
                     ProcessStartInfo psi = new ProcessStartInfo(chromePath, args);
                     psi.UseShellExecute = false;
                     Process.Start(psi);
@@ -538,6 +560,63 @@ namespace WebTabScreenShare
                 _btnCopyLink.Text = "✓ Copied!";
                 _copyResetTimer.Stop();
                 _copyResetTimer.Start();
+            }
+            catch { }
+        }
+
+        private void OnPhoneAccessChanged(object sender, EventArgs e)
+        {
+            bool enable = _chkPhoneAccess.Checked;
+            try
+            {
+                _server.SetAllowLanAccess(enable);
+                _urlLabel.Text = _server.Url;
+
+                if (enable)
+                {
+                    string lanUrl = _server.LanUrl;
+                    if (!string.IsNullOrEmpty(lanUrl))
+                    {
+                        _phoneUrlLabel.Text = "Phone: " + lanUrl;
+                        _phoneUrlLabel.ForeColor = Color.FromArgb(134, 239, 172);
+                        _btnCopyPhone.Visible = true;
+                    }
+                    else
+                    {
+                        _phoneUrlLabel.Text = "Connect Wi-Fi or turn on Hotspot, then toggle again";
+                        _phoneUrlLabel.ForeColor = UiColors.WarnAmber;
+                        _btnCopyPhone.Visible = false;
+                    }
+                }
+                else
+                {
+                    _phoneUrlLabel.Text = "Off · Local PC only (127.0.0.1)";
+                    _phoneUrlLabel.ForeColor = UiColors.TextMuted;
+                    _btnCopyPhone.Visible = false;
+                }
+                RefreshLiveIndicators();
+            }
+            catch (Exception ex)
+            {
+                _chkPhoneAccess.Checked = false;
+                _phoneUrlLabel.Text = "Could not enable LAN: " + ex.Message;
+                _phoneUrlLabel.ForeColor = UiColors.DangerRedHover;
+                _btnCopyPhone.Visible = false;
+            }
+        }
+
+        private void CopyPhoneLinkToClipboard()
+        {
+            try
+            {
+                string lanUrl = _server.LanUrl;
+                if (!string.IsNullOrEmpty(lanUrl))
+                {
+                    Clipboard.SetText(lanUrl);
+                    _btnCopyPhone.Text = "✓";
+                    _copyResetTimer.Stop();
+                    _copyResetTimer.Start();
+                }
             }
             catch { }
         }
