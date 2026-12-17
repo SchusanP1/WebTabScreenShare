@@ -192,13 +192,13 @@ namespace WebTabScreenShare
                 }
 
                 // HoldLastFrame always holds the last clean frame whenever viewer is visible.
-                // SmartAuto holds the last clean frame whenever Chrome covers >= 55% of the captured monitor
-                // (so clicking back to Chrome / Gemini keeps showing your crisp IDE instead of a blank shield!).
+                // SmartAuto only holds the last clean frame when Chrome fills almost the entire captured monitor (>= 88%)
+                // so opening IntelliJ or any non-maximized app window over Chrome NEVER freezes the stream.
                 bool shouldHoldLastClean =
                     visibleViewerRegion != null &&
                     _lastCleanJpeg != null &&
                     (AntiLoopMode == AntiLoopMode.HoldLastFrame ||
-                     (AntiLoopMode == AntiLoopMode.SmartAuto && visibleCoverage >= 0.55));
+                     (AntiLoopMode == AntiLoopMode.SmartAuto && visibleCoverage >= 0.88));
 
                 if (shouldHoldLastClean)
                 {
@@ -226,7 +226,7 @@ namespace WebTabScreenShare
                         {
                             shieldTriggered = true;
                             bool drawHintCard = (AntiLoopMode == AntiLoopMode.SmartMask) ||
-                                                (visibleCoverage >= 0.55 && _lastCleanJpeg == null);
+                                                (visibleCoverage >= 0.88 && _lastCleanJpeg == null);
                             PaintAntiLoopShield(g, visibleViewerRegion, viewerMaskRects, drawHintCard);
                         }
                     }
@@ -234,7 +234,7 @@ namespace WebTabScreenShare
                     int outW, outH;
                     byte[] jpeg = EncodeJpeg(raw, MaxWidth, JpegQuality, out outW, out outH);
 
-                    if (!shieldTriggered || visibleCoverage < 0.55)
+                    if (!shieldTriggered || visibleCoverage < 0.88)
                     {
                         _lastCleanJpeg = jpeg;
                         _lastCleanWidth = outW;
@@ -279,12 +279,35 @@ namespace WebTabScreenShare
                 return RenderInfoFrame("Selected window is minimized", "Restore the window to resume live capture.");
             }
 
-            NativeMethods.RECT winRect;
-            if (!NativeMethods.GetWindowRect(hWnd, out winRect))
-                return null;
-
-            Rectangle r = winRect.ToRectangle();
+            Rectangle r = NativeMethods.GetAccurateWindowBounds(hWnd);
+            if (r.Width <= 0 || r.Height <= 0)
+            {
+                NativeMethods.RECT winRect;
+                if (!NativeMethods.GetWindowRect(hWnd, out winRect))
+                    return null;
+                r = winRect.ToRectangle();
+            }
             if (r.Width <= 0 || r.Height <= 0) return null;
+
+            // Check if this window (or a child/popup dialog belonging to the same IDE process) is currently in the foreground.
+            // GPU-accelerated apps like IntelliJ IDEA (Direct3D/OpenGL) can return stale frames via PrintWindow while typing,
+            // whereas CopyFromScreen reads the live Windows DWM compositor directly (every keystroke & popup is 100% live!).
+            bool useLiveDesktopCapture = false;
+            IntPtr fgWnd = NativeMethods.GetForegroundWindow();
+            if (fgWnd == hWnd)
+            {
+                useLiveDesktopCapture = true;
+            }
+            else if (fgWnd != IntPtr.Zero)
+            {
+                uint targetPid, fgPid;
+                NativeMethods.GetWindowThreadProcessId(hWnd, out targetPid);
+                NativeMethods.GetWindowThreadProcessId(fgWnd, out fgPid);
+                if (targetPid != 0 && targetPid == fgPid)
+                {
+                    useLiveDesktopCapture = true;
+                }
+            }
 
             using (Bitmap raw = new Bitmap(r.Width, r.Height, PixelFormat.Format32bppPArgb))
             {
@@ -292,16 +315,24 @@ namespace WebTabScreenShare
                 using (Graphics g = Graphics.FromImage(raw))
                 {
                     g.Clear(Color.FromArgb(17, 19, 24));
-                    IntPtr hdc = g.GetHdc();
-                    try
+                    if (useLiveDesktopCapture)
                     {
-                        ok = NativeMethods.PrintWindow(hWnd, hdc, NativeMethods.PW_RENDERFULLCONTENT);
-                        if (!ok)
-                            ok = NativeMethods.PrintWindow(hWnd, hdc, 0);
+                        g.CopyFromScreen(r.Left, r.Top, 0, 0, r.Size, CopyPixelOperation.SourceCopy);
+                        ok = true;
                     }
-                    finally
+                    else
                     {
-                        g.ReleaseHdc(hdc);
+                        IntPtr hdc = g.GetHdc();
+                        try
+                        {
+                            ok = NativeMethods.PrintWindow(hWnd, hdc, NativeMethods.PW_RENDERFULLCONTENT);
+                            if (!ok)
+                                ok = NativeMethods.PrintWindow(hWnd, hdc, 0);
+                        }
+                        finally
+                        {
+                            g.ReleaseHdc(hdc);
+                        }
                     }
 
                     if (ok && ShowCursor)

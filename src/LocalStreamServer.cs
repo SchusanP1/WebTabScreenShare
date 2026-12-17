@@ -714,20 +714,44 @@ namespace WebTabScreenShare
     display: block;
     background: #0b0d12;
   }
+  #keepalive {
+    position: fixed;
+    width: 1px;
+    height: 1px;
+    opacity: 0.001;
+    pointer-events: none;
+  }
 </style>
 </head>
 <body>
   <main>
     <canvas id=""screen""></canvas>
+    <video id=""keepalive"" muted autoplay playsinline></video>
   </main>
 <script>
 (function() {
   var canvas = document.getElementById('screen');
-  var ctx = canvas.getContext('2d', { alpha: false });
+  // willReadFrequently keeps Skia 2D commits synchronous and avoids occluded GPU swap stalls
+  var ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+  var keepalive = document.getElementById('keepalive');
   var ws = null;
   var decoding = false;
   var pendingBlob = null;
   var reconnectTimer = null;
+  var keepaliveStarted = false;
+  var frameCount = 0;
+
+  function ensureKeepalive() {
+    if (keepaliveStarted) return;
+    try {
+      if (canvas.captureStream && canvas.width > 0 && canvas.height > 0) {
+        keepalive.srcObject = canvas.captureStream(15);
+        var p = keepalive.play();
+        if (p && p.catch) p.catch(function() {});
+        keepaliveStarted = true;
+      }
+    } catch (e) {}
+  }
 
   function drawBlob(blob) {
     if (decoding) {
@@ -742,6 +766,8 @@ namespace WebTabScreenShare
       }
       ctx.drawImage(bmp, 0, 0);
       bmp.close();
+      frameCount++;
+      ensureKeepalive();
       decoding = false;
       if (pendingBlob) {
         var next = pendingBlob;
@@ -791,11 +817,20 @@ namespace WebTabScreenShare
     }, 900);
   }
 
+  document.addEventListener('visibilitychange', function() {
+    if (!document.hidden) {
+      loadInitialFrame();
+      connectWs();
+    }
+  });
+
   window.addEventListener('load', function() {
-    // Start streaming right after Chrome marks the page fully loaded
     setTimeout(function() {
       loadInitialFrame();
       connectWs();
+      if (navigator.wakeLock && navigator.wakeLock.request) {
+        navigator.wakeLock.request('screen').catch(function() {});
+      }
     }, 40);
   });
 })();

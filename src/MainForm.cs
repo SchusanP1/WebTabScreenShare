@@ -480,7 +480,8 @@ namespace WebTabScreenShare
                 string chromePath = FindChromeExecutable();
                 if (!string.IsNullOrEmpty(chromePath))
                 {
-                    ProcessStartInfo psi = new ProcessStartInfo(chromePath, "\"" + url + "\"");
+                    string args = "--disable-backgrounding-occluded-windows --disable-features=CalculateNativeWinOcclusion \"" + url + "\"";
+                    ProcessStartInfo psi = new ProcessStartInfo(chromePath, args);
                     psi.UseShellExecute = false;
                     Process.Start(psi);
                     return;
