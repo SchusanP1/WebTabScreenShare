@@ -29,8 +29,10 @@ namespace WebTabScreenShare
         private volatile bool _sharing;
         private volatile bool _allowLanAccess;
         private volatile int _targetFps = 15;
+        private volatile int _autoRefreshSeconds = 3;
         private volatile bool _lastShieldActive;
         private int _streamClientCount;
+        private long _lastViewerSeenTicks;
 
         private CaptureSourceItem _currentSource;
         private byte[] _latestJpeg;
@@ -88,6 +90,12 @@ namespace WebTabScreenShare
         {
             get { return _targetFps; }
             set { _targetFps = Math.Max(4, Math.Min(30, value)); }
+        }
+
+        public int AutoRefreshSeconds
+        {
+            get { return _autoRefreshSeconds; }
+            set { _autoRefreshSeconds = Math.Max(0, Math.Min(60, value)); }
         }
 
         public AntiLoopMode AntiLoopMode
@@ -374,7 +382,9 @@ namespace WebTabScreenShare
                 }
 
                 int viewers = ConnectedViewers;
-                int effectiveFps = viewers > 0 ? _targetFps : 2;
+                long lastSeen = Interlocked.Read(ref _lastViewerSeenTicks);
+                bool recentlyHadViewer = viewers > 0 || (lastSeen > 0 && ((Stopwatch.GetTimestamp() - lastSeen) / (double)Stopwatch.Frequency) < 6.0);
+                int effectiveFps = recentlyHadViewer ? _targetFps : 2;
                 int targetMs = Math.Max(30, 1000 / effectiveFps);
                 int elapsed = (int)sw.ElapsedMilliseconds;
                 int sleepMs = targetMs - elapsed;
@@ -449,6 +459,7 @@ namespace WebTabScreenShare
                 }
                 else if (path == "/" || path == "/index.html")
                 {
+                    Interlocked.Exchange(ref _lastViewerSeenTicks, Stopwatch.GetTimestamp());
                     SendHtmlResponse(stream, BuildViewerHtml());
                 }
                 else if (path == "/status")
@@ -557,6 +568,7 @@ namespace WebTabScreenShare
             client.SendTimeout = 5000;
 
             Interlocked.Increment(ref _streamClientCount);
+            Interlocked.Exchange(ref _lastViewerSeenTicks, Stopwatch.GetTimestamp());
             try
             {
                 long lastSentSeq = -1;
@@ -564,6 +576,7 @@ namespace WebTabScreenShare
 
                 while (_running && client.Connected)
                 {
+                    Interlocked.Exchange(ref _lastViewerSeenTicks, Stopwatch.GetTimestamp());
                     try
                     {
                         while (stream.DataAvailable)
@@ -726,7 +739,7 @@ namespace WebTabScreenShare
                 h = _latestHeight;
             }
             return string.Format(
-                "{{\"sharing\":{0},\"source\":\"{1}\",\"fps\":{2},\"width\":{3},\"height\":{4},\"shieldActive\":{5},\"viewers\":{6},\"lanEnabled\":{7}}}",
+                "{{\"sharing\":{0},\"source\":\"{1}\",\"fps\":{2},\"width\":{3},\"height\":{4},\"shieldActive\":{5},\"viewers\":{6},\"lanEnabled\":{7},\"autoRefreshSec\":{8}}}",
                 _sharing ? "true" : "false",
                 sourceName,
                 _targetFps,
@@ -734,7 +747,8 @@ namespace WebTabScreenShare
                 h,
                 _lastShieldActive ? "true" : "false",
                 ConnectedViewers,
-                _allowLanAccess ? "true" : "false");
+                _allowLanAccess ? "true" : "false",
+                _autoRefreshSeconds);
         }
 
         private static string EscapeJson(string s)
@@ -793,146 +807,170 @@ namespace WebTabScreenShare
 
         private string BuildViewerHtml()
         {
-            // 100% pure zero-text viewer page with silent Picture-in-Picture support:
-            // - ZERO visible or hidden text/buttons in the DOM so Gemini never reads UI labels
-            // - Double-click anywhere (or press 'P') to pop out a floating Picture-in-Picture mini window
-            //   that keeps Chrome rendering at 15 FPS even when you switch tabs or cover Chrome
-            // - Works on desktop Chrome and phone browsers (Android/iOS) over laptop hotspot / Wi-Fi
-            return @"<!DOCTYPE html>
-<html lang=""en"">
-<head>
-<meta charset=""utf-8"">
-<meta name=""viewport"" content=""width=device-width, initial-scale=1"">
-<title>WebTab Screen Share</title>
-<link rel=""icon"" href=""data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Crect x='14' y='16' width='36' height='24' rx='4' fill='none' stroke='white' stroke-width='4'/%3E%3Cline x1='24' y1='48' x2='40' y2='48' stroke='white' stroke-width='4' stroke-linecap='round'/%3E%3Ccircle cx='48' cy='18' r='6' fill='%2322c55e'/%3E%3C/svg%3E"">
-<style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { width: 100%; height: 100%; background: #0b0d12; overflow: hidden; }
-  #liveVideo, #screen {
-    position: fixed;
-    inset: 0;
-    width: 100vw;
-    height: 100vh;
-    object-fit: contain;
-    display: block;
-    background: #0b0d12;
-  }
-  #liveVideo { opacity: 0.001; pointer-events: none; z-index: 1; }
-  #screen { z-index: 2; cursor: default; }
-</style>
-</head>
-<body>
-  <video id=""liveVideo"" muted autoplay playsinline></video>
-  <canvas id=""screen""></canvas>
-<script>
-(function() {
-  var canvas = document.getElementById('screen');
-  var ctx = canvas.getContext('2d', { alpha: false });
-  var liveVideo = document.getElementById('liveVideo');
-  var ws = null;
-  var decoding = false;
-  var pendingBlob = null;
-  var reconnectTimer = null;
-  var videoStreamReady = false;
+            // Pure zero-text viewer with inline newest screenshot + optional localhost auto-refresh:
+            // - Embeds the latest captured JPEG directly inline (<img id="snap">) so every location.reload()
+            //   paints the exact latest IntelliJ/IDE screen on byte 1 with ZERO white/black flash!
+            // - On localhost/127.0.0.1, auto-reloads on the EXACT SAME URL every N seconds (configurable in app,
+            //   default 3s) so Gemini in Chrome always gets a fresh tab refresh without manually clicking Refresh.
+            // - On Phone / Hotspot LAN IPs, auto-reload is skipped so the phone gets pure 15 FPS WebSocket streaming.
+            byte[] snapshot;
+            lock (_frameLock)
+            {
+                snapshot = _latestJpeg;
+            }
 
-  function ensureVideoStream() {
-    if (videoStreamReady) return;
-    try {
-      if (canvas.captureStream && canvas.width > 0 && canvas.height > 0) {
-        liveVideo.srcObject = canvas.captureStream(15);
-        var p = liveVideo.play();
-        if (p && p.catch) p.catch(function() {});
-        videoStreamReady = true;
-      }
-    } catch (e) {}
-  }
+            string inlineImgTag = "";
+            if (snapshot != null && snapshot.Length > 0)
+            {
+                string b64 = Convert.ToBase64String(snapshot);
+                inlineImgTag = "<img id=\"snap\" src=\"data:image/jpeg;base64," + b64 + "\" alt=\"\">";
+            }
 
-  function toggleMiniPopup() {
-    try {
-      ensureVideoStream();
-      if (document.pictureInPictureElement) {
-        document.exitPictureInPicture().catch(function() {});
-      } else if (document.pictureInPictureEnabled && liveVideo.requestPictureInPicture) {
-        liveVideo.requestPictureInPicture().catch(function() {});
-      }
-    } catch (e) {}
-  }
+            int refreshSec = _autoRefreshSeconds;
 
-  // Double-click anywhere or press 'P' to toggle Chrome's always-on-top mini PiP pop-up (zero DOM text!)
-  canvas.addEventListener('dblclick', toggleMiniPopup);
-  document.addEventListener('keydown', function(e) {
-    if ((e.key === 'p' || e.key === 'P') && !e.ctrlKey && !e.altKey && !e.metaKey) {
-      toggleMiniPopup();
-    }
-  });
-
-  function drawBlob(blob) {
-    if (decoding) { pendingBlob = blob; return; }
-    decoding = true;
-    createImageBitmap(blob).then(function(bmp) {
-      if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-        canvas.width = bmp.width;
-        canvas.height = bmp.height;
-      }
-      ctx.drawImage(bmp, 0, 0);
-      bmp.close();
-      ensureVideoStream();
-      decoding = false;
-      if (pendingBlob) {
-        var next = pendingBlob;
-        pendingBlob = null;
-        drawBlob(next);
-      }
-    }).catch(function() { decoding = false; });
-  }
-
-  function loadInitialFrame() {
-    fetch('/frame.jpg?t=' + Date.now(), { cache: 'no-store' })
-      .then(function(r) { return r.ok ? r.blob() : null; })
-      .then(function(blob) { if (blob) drawBlob(blob); })
-      .catch(function() {});
-  }
-
-  function connectWs() {
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
-    var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-    ws = new WebSocket(proto + location.host + '/ws');
-    ws.binaryType = 'blob';
-    ws.onmessage = function(ev) {
-      if (ev.data instanceof Blob) drawBlob(ev.data);
-    };
-    ws.onclose = function() { scheduleReconnect(); };
-    ws.onerror = function() { try { ws.close(); } catch (e) {} };
-  }
-
-  function scheduleReconnect() {
-    if (reconnectTimer) return;
-    reconnectTimer = setTimeout(function() {
-      reconnectTimer = null;
-      connectWs();
-    }, 800);
-  }
-
-  document.addEventListener('visibilitychange', function() {
-    if (!document.hidden) {
-      loadInitialFrame();
-      connectWs();
-    }
-  });
-
-  window.addEventListener('load', function() {
-    setTimeout(function() {
-      loadInitialFrame();
-      connectWs();
-      if (navigator.wakeLock && navigator.wakeLock.request) {
-        navigator.wakeLock.request('screen').catch(function() {});
-      }
-    }, 30);
-  });
-})();
-</script>
-</body>
-</html>";
+            return "<!DOCTYPE html>\n" +
+"<html lang=\"en\">\n" +
+"<head>\n" +
+"<meta charset=\"utf-8\">\n" +
+"<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n" +
+"<title>WebTab Screen Share</title>\n" +
+"<link rel=\"icon\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Crect x='14' y='16' width='36' height='24' rx='4' fill='none' stroke='white' stroke-width='4'/%3E%3Cline x1='24' y1='48' x2='40' y2='48' stroke='white' stroke-width='4' stroke-linecap='round'/%3E%3Ccircle cx='48' cy='18' r='6' fill='%2322c55e'/%3E%3C/svg%3E\">\n" +
+"<style>\n" +
+"  * { box-sizing: border-box; margin: 0; padding: 0; }\n" +
+"  html, body { width: 100%; height: 100%; background: #0b0d12; overflow: hidden; }\n" +
+"  #snap, #liveVideo, #screen {\n" +
+"    position: fixed;\n" +
+"    inset: 0;\n" +
+"    width: 100vw;\n" +
+"    height: 100vh;\n" +
+"    object-fit: contain;\n" +
+"    display: block;\n" +
+"    background: #0b0d12;\n" +
+"  }\n" +
+"  #liveVideo { opacity: 0.001; pointer-events: none; z-index: 1; }\n" +
+"  #snap { z-index: 2; }\n" +
+"  #screen { z-index: 3; opacity: 0; cursor: default; }\n" +
+"  #screen.live { opacity: 1; }\n" +
+"</style>\n" +
+"</head>\n" +
+"<body>\n" +
+"  <video id=\"liveVideo\" muted autoplay playsinline></video>\n" +
+"  " + inlineImgTag + "\n" +
+"  <canvas id=\"screen\"></canvas>\n" +
+"<script>\n" +
+"(function() {\n" +
+"  var AUTO_REFRESH_SEC = " + refreshSec.ToString() + ";\n" +
+"  var isLocal = (location.hostname === 'localhost' || location.hostname === '127.0.0.1');\n" +
+"  var canvas = document.getElementById('screen');\n" +
+"  var ctx = canvas.getContext('2d', { alpha: false });\n" +
+"  var liveVideo = document.getElementById('liveVideo');\n" +
+"  var ws = null;\n" +
+"  var decoding = false;\n" +
+"  var pendingBlob = null;\n" +
+"  var reconnectTimer = null;\n" +
+"  var videoStreamReady = false;\n" +
+"  var reloading = false;\n" +
+"\n" +
+"  function ensureVideoStream() {\n" +
+"    if (videoStreamReady) return;\n" +
+"    try {\n" +
+"      if (canvas.captureStream && canvas.width > 0 && canvas.height > 0) {\n" +
+"        liveVideo.srcObject = canvas.captureStream(15);\n" +
+"        var p = liveVideo.play();\n" +
+"        if (p && p.catch) p.catch(function() {});\n" +
+"        videoStreamReady = true;\n" +
+"      }\n" +
+"    } catch (e) {}\n" +
+"  }\n" +
+"\n" +
+"  function toggleMiniPopup() {\n" +
+"    try {\n" +
+"      ensureVideoStream();\n" +
+"      if (document.pictureInPictureElement) {\n" +
+"        document.exitPictureInPicture().catch(function() {});\n" +
+"      } else if (document.pictureInPictureEnabled && liveVideo.requestPictureInPicture) {\n" +
+"        liveVideo.requestPictureInPicture().catch(function() {});\n" +
+"      }\n" +
+"    } catch (e) {}\n" +
+"  }\n" +
+"\n" +
+"  canvas.addEventListener('dblclick', toggleMiniPopup);\n" +
+"  document.addEventListener('keydown', function(e) {\n" +
+"    if ((e.key === 'p' || e.key === 'P') && !e.ctrlKey && !e.altKey && !e.metaKey) {\n" +
+"      toggleMiniPopup();\n" +
+"    }\n" +
+"  });\n" +
+"\n" +
+"  function drawBlob(blob) {\n" +
+"    if (reloading) return;\n" +
+"    if (decoding) { pendingBlob = blob; return; }\n" +
+"    decoding = true;\n" +
+"    createImageBitmap(blob).then(function(bmp) {\n" +
+"      if (canvas.width !== bmp.width || canvas.height !== bmp.height) {\n" +
+"        canvas.width = bmp.width;\n" +
+"        canvas.height = bmp.height;\n" +
+"      }\n" +
+"      ctx.drawImage(bmp, 0, 0);\n" +
+"      bmp.close();\n" +
+"      if (!canvas.classList.contains('live')) canvas.classList.add('live');\n" +
+"      ensureVideoStream();\n" +
+"      decoding = false;\n" +
+"      if (pendingBlob) {\n" +
+"        var next = pendingBlob;\n" +
+"        pendingBlob = null;\n" +
+"        drawBlob(next);\n" +
+"      }\n" +
+"    }).catch(function() { decoding = false; });\n" +
+"  }\n" +
+"\n" +
+"  function connectWs() {\n" +
+"    if (reloading) return;\n" +
+"    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;\n" +
+"    var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';\n" +
+"    ws = new WebSocket(proto + location.host + '/ws');\n" +
+"    ws.binaryType = 'blob';\n" +
+"    ws.onmessage = function(ev) {\n" +
+"      if (ev.data instanceof Blob) drawBlob(ev.data);\n" +
+"    };\n" +
+"    ws.onclose = function() { if (!reloading) scheduleReconnect(); };\n" +
+"    ws.onerror = function() { try { ws.close(); } catch (e) {} };\n" +
+"  }\n" +
+"\n" +
+"  function scheduleReconnect() {\n" +
+"    if (reconnectTimer || reloading) return;\n" +
+"    reconnectTimer = setTimeout(function() {\n" +
+"      reconnectTimer = null;\n" +
+"      connectWs();\n" +
+"    }, 800);\n" +
+"  }\n" +
+"\n" +
+"  function scheduleAutoRefresh() {\n" +
+"    if (!isLocal || AUTO_REFRESH_SEC <= 0) return;\n" +
+"    setTimeout(function() {\n" +
+"      if (document.pictureInPictureElement) {\n" +
+"        // Do not tear down PiP if user explicitly popped it out\n" +
+"        scheduleAutoRefresh();\n" +
+"        return;\n" +
+"      }\n" +
+"      reloading = true;\n" +
+"      try { if (ws) ws.close(); } catch (e) {}\n" +
+"      location.reload();\n" +
+"    }, AUTO_REFRESH_SEC * 1000);\n" +
+"  }\n" +
+"\n" +
+"  window.addEventListener('load', function() {\n" +
+"    setTimeout(function() {\n" +
+"      connectWs();\n" +
+"      scheduleAutoRefresh();\n" +
+"      if (navigator.wakeLock && navigator.wakeLock.request) {\n" +
+"        navigator.wakeLock.request('screen').catch(function() {});\n" +
+"      }\n" +
+"    }, 25);\n" +
+"  });\n" +
+"})();\n" +
+"</script>\n" +
+"</body>\n" +
+"</html>";
         }
     }
 }

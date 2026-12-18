@@ -24,6 +24,7 @@ namespace WebTabScreenShare
         private RoundedButton _btnRefreshSources;
         private ComboBox _cmbAntiLoop;
         private ComboBox _cmbQuality;
+        private ComboBox _cmbAutoRefresh;
         private CheckBox _chkPhoneAccess;
         private Label _phoneUrlLabel;
         private RoundedButton _btnCopyPhone;
@@ -51,7 +52,7 @@ namespace WebTabScreenShare
             ForeColor = UiColors.TextPrimary;
             DoubleBuffered = true;
             ShowInTaskbar = true;
-            Size = new Size(S(406), S(496));
+            Size = new Size(S(406), S(548));
             Icon = IconHelper.CreateAppIcon(32);
 
             BuildMinimalUi();
@@ -222,7 +223,7 @@ namespace WebTabScreenShare
 
             // ---- Card 2: Screen & Anti-Loop Controls ----
             RoundedCardPanel srcCard = new RoundedCardPanel();
-            srcCard.SetBounds(pad, S(182), contentW, S(234));
+            srcCard.SetBounds(pad, S(182), contentW, S(286));
 
             Label srcLabel = new Label();
             srcLabel.Text = "SCREEN OR APP WINDOW TO SHARE";
@@ -336,6 +337,40 @@ namespace WebTabScreenShare
             };
             srcCard.Controls.Add(_cmbQuality);
 
+            Label refreshLbl = new Label();
+            refreshLbl.Text = "AUTO-REFRESH CHROME TAB (FOR GEMINI LIVE)";
+            refreshLbl.Font = new Font("Segoe UI", 7.8f, FontStyle.Bold);
+            refreshLbl.ForeColor = UiColors.TextMuted;
+            refreshLbl.AutoSize = true;
+            refreshLbl.Location = new Point(S(14), S(136));
+            srcCard.Controls.Add(refreshLbl);
+
+            _cmbAutoRefresh = new ComboBox();
+            _cmbAutoRefresh.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cmbAutoRefresh.FlatStyle = FlatStyle.Flat;
+            _cmbAutoRefresh.BackColor = UiColors.BgInput;
+            _cmbAutoRefresh.ForeColor = UiColors.TextPrimary;
+            _cmbAutoRefresh.Font = new Font("Segoe UI", 9f);
+            _cmbAutoRefresh.Items.AddRange(new object[]
+            {
+                "Every 3 sec (Recommended)",
+                "Every 2 sec (Fast)",
+                "Every 1 sec (Ultra Fast)",
+                "Every 5 sec (Calm)",
+                "Off (Live WebSocket Only)"
+            });
+            _cmbAutoRefresh.SelectedIndex = 0;
+            _cmbAutoRefresh.SetBounds(S(14), S(156), contentW - S(28), S(28));
+            _cmbAutoRefresh.SelectedIndexChanged += delegate
+            {
+                if (_cmbAutoRefresh.SelectedIndex == 0) _server.AutoRefreshSeconds = 3;
+                else if (_cmbAutoRefresh.SelectedIndex == 1) _server.AutoRefreshSeconds = 2;
+                else if (_cmbAutoRefresh.SelectedIndex == 2) _server.AutoRefreshSeconds = 1;
+                else if (_cmbAutoRefresh.SelectedIndex == 3) _server.AutoRefreshSeconds = 5;
+                else _server.AutoRefreshSeconds = 0;
+            };
+            srcCard.Controls.Add(_cmbAutoRefresh);
+
             _chkPhoneAccess = new CheckBox();
             _chkPhoneAccess.Text = "Allow Phone / Hotspot Access (Wi-Fi / LAN)";
             _chkPhoneAccess.Checked = false;
@@ -343,7 +378,7 @@ namespace WebTabScreenShare
             _chkPhoneAccess.BackColor = UiColors.BgCard;
             _chkPhoneAccess.Font = new Font("Segoe UI", 8.8f);
             _chkPhoneAccess.AutoSize = true;
-            _chkPhoneAccess.Location = new Point(S(14), S(138));
+            _chkPhoneAccess.Location = new Point(S(14), S(194));
             _chkPhoneAccess.CheckedChanged += OnPhoneAccessChanged;
             srcCard.Controls.Add(_chkPhoneAccess);
 
@@ -352,7 +387,7 @@ namespace WebTabScreenShare
             _phoneUrlLabel.Font = new Font("Consolas", 8.6f);
             _phoneUrlLabel.ForeColor = UiColors.TextMuted;
             _phoneUrlLabel.AutoSize = false;
-            _phoneUrlLabel.SetBounds(S(14), S(166), contentW - S(28) - S(64), S(24));
+            _phoneUrlLabel.SetBounds(S(14), S(220), contentW - S(28) - S(64), S(24));
             srcCard.Controls.Add(_phoneUrlLabel);
 
             _btnCopyPhone = new RoundedButton();
@@ -362,7 +397,7 @@ namespace WebTabScreenShare
             _btnCopyPhone.HoverColor = UiColors.NeutralBtnHover;
             _btnCopyPhone.CornerRadius = 6;
             _btnCopyPhone.Visible = false;
-            _btnCopyPhone.SetBounds(contentW - S(14) - S(58), S(162), S(58), S(24));
+            _btnCopyPhone.SetBounds(contentW - S(14) - S(58), S(216), S(58), S(24));
             _btnCopyPhone.Click += delegate { CopyPhoneLinkToClipboard(); };
             srcCard.Controls.Add(_btnCopyPhone);
 
@@ -371,13 +406,13 @@ namespace WebTabScreenShare
             _shieldStateLabel.Font = new Font("Segoe UI", 8.2f);
             _shieldStateLabel.ForeColor = UiColors.TextSecondary;
             _shieldStateLabel.AutoSize = false;
-            _shieldStateLabel.SetBounds(S(14), S(196), contentW - S(28), S(24));
+            _shieldStateLabel.SetBounds(S(14), S(250), contentW - S(28), S(24));
             srcCard.Controls.Add(_shieldStateLabel);
 
             Controls.Add(srcCard);
 
             // ---- Bottom Controls: Pause/Resume | Quit ----
-            int bottomY = S(432);
+            int bottomY = S(484);
             int btnH = S(40);
             int gap = S(10);
             int quitW = S(124);

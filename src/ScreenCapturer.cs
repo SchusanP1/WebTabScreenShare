@@ -307,9 +307,10 @@ namespace WebTabScreenShare
             }
             if (r.Width <= 0 || r.Height <= 0) return null;
 
-            // Check if this window (or a child/popup dialog belonging to the same IDE process) is currently in the foreground.
-            // GPU-accelerated apps like IntelliJ IDEA (Direct3D/OpenGL) can return stale frames via PrintWindow while typing,
-            // whereas CopyFromScreen reads the live Windows DWM compositor directly (every keystroke & popup is 100% live!).
+            // Check if this window is mostly visible on screen (not covered by another full window).
+            // GPU-accelerated apps like IntelliJ IDEA (Direct3D/OpenGL) return stale frames via PrintWindow while typing,
+            // AND clicking a small floating Gemini Live pop-up over IntelliJ makes IntelliJ lose foreground focus!
+            // Using CopyFromScreen whenever the window is foreground OR >= 50% uncovered keeps every typed character 100% live.
             bool useLiveDesktopCapture = false;
             IntPtr fgWnd = NativeMethods.GetForegroundWindow();
             if (fgWnd == hWnd)
@@ -324,6 +325,19 @@ namespace WebTabScreenShare
                 if (targetPid != 0 && targetPid == fgPid)
                 {
                     useLiveDesktopCapture = true;
+                }
+                else
+                {
+                    // If the foreground window (like Gemini's small floating Live pop-up) covers < 50% of IntelliJ,
+                    // keep using live DWM CopyFromScreen so typing stays 100% up-to-date!
+                    Rectangle fgRect = NativeMethods.GetAccurateWindowBounds(fgWnd);
+                    Rectangle overlap = Rectangle.Intersect(r, fgRect);
+                    double winArea = (double)r.Width * (double)r.Height;
+                    double overlapArea = overlap.IsEmpty ? 0.0 : (double)overlap.Width * (double)overlap.Height;
+                    if (winArea > 0 && (overlapArea / winArea) < 0.50)
+                    {
+                        useLiveDesktopCapture = true;
+                    }
                 }
             }
 
