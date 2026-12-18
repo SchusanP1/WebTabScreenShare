@@ -29,12 +29,6 @@ namespace WebTabScreenShare
         public const int CURSOR_SHOWING = 0x00000001;
         public const uint DI_NORMAL = 0x0003;
 
-        public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
-        public static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
-        public const uint SWP_NOSIZE = 0x0001;
-        public const uint SWP_NOMOVE = 0x0002;
-        public const uint SWP_NOACTIVATE = 0x0010;
-
         public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
 
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
@@ -132,10 +126,6 @@ namespace WebTabScreenShare
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
-
-        [DllImport("user32.dll")]
-        public static extern bool SetWindowPos(
-            IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
         [DllImport("user32.dll")]
         public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
@@ -261,28 +251,6 @@ namespace WebTabScreenShare
                 return rect.ToRectangle();
 
             return Rectangle.Empty;
-        }
-
-        public static int SetViewerWindowsTopMost(string titleSignature, bool topMost)
-        {
-            int count = 0;
-            IntPtr insertAfter = topMost ? HWND_TOPMOST : HWND_NOTOPMOST;
-            uint flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-
-            EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
-            {
-                if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
-                string title = GetWindowTitle(hWnd);
-                if (!string.IsNullOrEmpty(title) &&
-                    title.IndexOf(titleSignature, StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    SetWindowPos(hWnd, insertAfter, 0, 0, 0, 0, flags);
-                    count++;
-                }
-                return true;
-            }, IntPtr.Zero);
-
-            return count;
         }
     }
 }
