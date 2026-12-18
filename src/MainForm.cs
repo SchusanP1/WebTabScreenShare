@@ -24,6 +24,7 @@ namespace WebTabScreenShare
         private RoundedButton _btnRefreshSources;
         private ComboBox _cmbAntiLoop;
         private ComboBox _cmbQuality;
+        private CheckBox _chkPinChrome;
         private CheckBox _chkPhoneAccess;
         private Label _phoneUrlLabel;
         private RoundedButton _btnCopyPhone;
@@ -51,7 +52,7 @@ namespace WebTabScreenShare
             ForeColor = UiColors.TextPrimary;
             DoubleBuffered = true;
             ShowInTaskbar = true;
-            Size = new Size(S(406), S(496));
+            Size = new Size(S(406), S(524));
             Icon = IconHelper.CreateAppIcon(32);
 
             BuildMinimalUi();
@@ -222,7 +223,7 @@ namespace WebTabScreenShare
 
             // ---- Card 2: Screen & Anti-Loop Controls ----
             RoundedCardPanel srcCard = new RoundedCardPanel();
-            srcCard.SetBounds(pad, S(182), contentW, S(234));
+            srcCard.SetBounds(pad, S(182), contentW, S(262));
 
             Label srcLabel = new Label();
             srcLabel.Text = "SCREEN OR APP WINDOW TO SHARE";
@@ -336,6 +337,20 @@ namespace WebTabScreenShare
             };
             srcCard.Controls.Add(_cmbQuality);
 
+            _chkPinChrome = new CheckBox();
+            _chkPinChrome.Text = "Pin Chrome Mini Pop-up On Top (Double-click tab = PiP)";
+            _chkPinChrome.Checked = true;
+            _chkPinChrome.ForeColor = UiColors.TextPrimary;
+            _chkPinChrome.BackColor = UiColors.BgCard;
+            _chkPinChrome.Font = new Font("Segoe UI", 8.6f);
+            _chkPinChrome.AutoSize = true;
+            _chkPinChrome.Location = new Point(S(14), S(138));
+            _chkPinChrome.CheckedChanged += delegate
+            {
+                NativeMethods.SetViewerWindowsTopMost(ScreenCapturer.ViewerTitleSignature, _chkPinChrome.Checked);
+            };
+            srcCard.Controls.Add(_chkPinChrome);
+
             _chkPhoneAccess = new CheckBox();
             _chkPhoneAccess.Text = "Allow Phone / Hotspot Access (Wi-Fi / LAN)";
             _chkPhoneAccess.Checked = false;
@@ -343,7 +358,7 @@ namespace WebTabScreenShare
             _chkPhoneAccess.BackColor = UiColors.BgCard;
             _chkPhoneAccess.Font = new Font("Segoe UI", 8.8f);
             _chkPhoneAccess.AutoSize = true;
-            _chkPhoneAccess.Location = new Point(S(14), S(138));
+            _chkPhoneAccess.Location = new Point(S(14), S(166));
             _chkPhoneAccess.CheckedChanged += OnPhoneAccessChanged;
             srcCard.Controls.Add(_chkPhoneAccess);
 
@@ -352,7 +367,7 @@ namespace WebTabScreenShare
             _phoneUrlLabel.Font = new Font("Consolas", 8.6f);
             _phoneUrlLabel.ForeColor = UiColors.TextMuted;
             _phoneUrlLabel.AutoSize = false;
-            _phoneUrlLabel.SetBounds(S(14), S(166), contentW - S(28) - S(64), S(24));
+            _phoneUrlLabel.SetBounds(S(14), S(194), contentW - S(28) - S(64), S(24));
             srcCard.Controls.Add(_phoneUrlLabel);
 
             _btnCopyPhone = new RoundedButton();
@@ -362,7 +377,7 @@ namespace WebTabScreenShare
             _btnCopyPhone.HoverColor = UiColors.NeutralBtnHover;
             _btnCopyPhone.CornerRadius = 6;
             _btnCopyPhone.Visible = false;
-            _btnCopyPhone.SetBounds(contentW - S(14) - S(58), S(162), S(58), S(24));
+            _btnCopyPhone.SetBounds(contentW - S(14) - S(58), S(190), S(58), S(24));
             _btnCopyPhone.Click += delegate { CopyPhoneLinkToClipboard(); };
             srcCard.Controls.Add(_btnCopyPhone);
 
@@ -371,13 +386,13 @@ namespace WebTabScreenShare
             _shieldStateLabel.Font = new Font("Segoe UI", 8.2f);
             _shieldStateLabel.ForeColor = UiColors.TextSecondary;
             _shieldStateLabel.AutoSize = false;
-            _shieldStateLabel.SetBounds(S(14), S(196), contentW - S(28), S(24));
+            _shieldStateLabel.SetBounds(S(14), S(224), contentW - S(28), S(24));
             srcCard.Controls.Add(_shieldStateLabel);
 
             Controls.Add(srcCard);
 
             // ---- Bottom Controls: Pause/Resume | Quit ----
-            int bottomY = S(432);
+            int bottomY = S(460);
             int btnH = S(40);
             int gap = S(10);
             int quitW = S(124);
@@ -498,6 +513,11 @@ namespace WebTabScreenShare
                 _shieldStateLabel.Text = "Shield ready · Local only · " + viewerWord;
                 _shieldStateLabel.ForeColor = UiColors.TextSecondary;
             }
+
+            if (_chkPinChrome != null && _chkPinChrome.Checked)
+            {
+                NativeMethods.SetViewerWindowsTopMost(ScreenCapturer.ViewerTitleSignature, true);
+            }
         }
 
         private void OpenInChrome()
@@ -508,8 +528,9 @@ namespace WebTabScreenShare
                 string chromePath = FindChromeExecutable();
                 if (!string.IsNullOrEmpty(chromePath))
                 {
-                    // Open in its own dedicated Chrome window so switching tabs in your main Chrome window never pauses it!
-                    string args = "--new-window --disable-backgrounding-occluded-windows --disable-features=CalculateNativeWinOcclusion \"" + url + "\"";
+                    // Open as a compact dedicated Chrome window so switching tabs in your main Chrome window never pauses it!
+                    string sizeFlag = (_chkPinChrome != null && _chkPinChrome.Checked) ? "--window-size=640,420 " : "";
+                    string args = "--new-window " + sizeFlag + "--disable-backgrounding-occluded-windows --disable-features=CalculateNativeWinOcclusion \"" + url + "\"";
                     ProcessStartInfo psi = new ProcessStartInfo(chromePath, args);
                     psi.UseShellExecute = false;
                     Process.Start(psi);
@@ -632,6 +653,7 @@ namespace WebTabScreenShare
 
             try { _statusTimer.Stop(); } catch { }
             try { _copyResetTimer.Stop(); } catch { }
+            try { NativeMethods.SetViewerWindowsTopMost(ScreenCapturer.ViewerTitleSignature, false); } catch { }
             try { _server.Stop(); } catch { }
             try
             {

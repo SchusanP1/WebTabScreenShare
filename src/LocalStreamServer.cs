@@ -793,21 +793,22 @@ namespace WebTabScreenShare
 
         private string BuildViewerHtml()
         {
-            // 100% pure zero-text viewer page:
-            // - ZERO visible or hidden text/buttons in the DOM so AI page readers never get distracted by UI labels
-            // - Instant-complete page load (zero tab spinner) + live 15 FPS WebSocket -> GPU-composited <canvas>
+            // 100% pure zero-text viewer page with silent Picture-in-Picture support:
+            // - ZERO visible or hidden text/buttons in the DOM so Gemini never reads UI labels
+            // - Double-click anywhere (or press 'P') to pop out a floating Picture-in-Picture mini window
+            //   that keeps Chrome rendering at 15 FPS even when you switch tabs or cover Chrome
             // - Works on desktop Chrome and phone browsers (Android/iOS) over laptop hotspot / Wi-Fi
             return @"<!DOCTYPE html>
 <html lang=""en"">
 <head>
 <meta charset=""utf-8"">
-<meta name=""viewport"" content=""width=device-width, initial-scale=1, maximum-scale=1"">
+<meta name=""viewport"" content=""width=device-width, initial-scale=1"">
 <title>WebTab Screen Share</title>
 <link rel=""icon"" href=""data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Crect x='14' y='16' width='36' height='24' rx='4' fill='none' stroke='white' stroke-width='4'/%3E%3Cline x1='24' y1='48' x2='40' y2='48' stroke='white' stroke-width='4' stroke-linecap='round'/%3E%3Ccircle cx='48' cy='18' r='6' fill='%2322c55e'/%3E%3C/svg%3E"">
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { width: 100%; height: 100%; background: #0b0d12; overflow: hidden; }
-  canvas {
+  #liveVideo, #screen {
     position: fixed;
     inset: 0;
     width: 100vw;
@@ -816,18 +817,54 @@ namespace WebTabScreenShare
     display: block;
     background: #0b0d12;
   }
+  #liveVideo { opacity: 0.001; pointer-events: none; z-index: 1; }
+  #screen { z-index: 2; cursor: default; }
 </style>
 </head>
 <body>
+  <video id=""liveVideo"" muted autoplay playsinline></video>
   <canvas id=""screen""></canvas>
 <script>
 (function() {
   var canvas = document.getElementById('screen');
   var ctx = canvas.getContext('2d', { alpha: false });
+  var liveVideo = document.getElementById('liveVideo');
   var ws = null;
   var decoding = false;
   var pendingBlob = null;
   var reconnectTimer = null;
+  var videoStreamReady = false;
+
+  function ensureVideoStream() {
+    if (videoStreamReady) return;
+    try {
+      if (canvas.captureStream && canvas.width > 0 && canvas.height > 0) {
+        liveVideo.srcObject = canvas.captureStream(15);
+        var p = liveVideo.play();
+        if (p && p.catch) p.catch(function() {});
+        videoStreamReady = true;
+      }
+    } catch (e) {}
+  }
+
+  function toggleMiniPopup() {
+    try {
+      ensureVideoStream();
+      if (document.pictureInPictureElement) {
+        document.exitPictureInPicture().catch(function() {});
+      } else if (document.pictureInPictureEnabled && liveVideo.requestPictureInPicture) {
+        liveVideo.requestPictureInPicture().catch(function() {});
+      }
+    } catch (e) {}
+  }
+
+  // Double-click anywhere or press 'P' to toggle Chrome's always-on-top mini PiP pop-up (zero DOM text!)
+  canvas.addEventListener('dblclick', toggleMiniPopup);
+  document.addEventListener('keydown', function(e) {
+    if ((e.key === 'p' || e.key === 'P') && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      toggleMiniPopup();
+    }
+  });
 
   function drawBlob(blob) {
     if (decoding) { pendingBlob = blob; return; }
@@ -839,6 +876,7 @@ namespace WebTabScreenShare
       }
       ctx.drawImage(bmp, 0, 0);
       bmp.close();
+      ensureVideoStream();
       decoding = false;
       if (pendingBlob) {
         var next = pendingBlob;
